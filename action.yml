@@ -3,16 +3,63 @@ description: Use PyAppify to package your python app
 author: ok-oldking
 
 inputs:
-  version:
-    description: The tag version of pyappify to use. Defaults to the latest tag. Strongly recommended to set to ensure consistancy.
+  app_version:
+    description: Exact application tag to prepare before installing dependencies. Defaults to the workflow tag on tag builds, or latest stable otherwise. Requires PyAppify v1.2.4 or newer.
     required: false
-  
-  use_release:
-    description: The github release version to use. Saves time for re-compiling and signing
+
+  use_git_url:
+    description: Clone the app from the profiles' git_url. Set to false, or leave git_url out of pyappify.yml, to package the app's local files instead (the checkout's tracked and untracked files minus ignored ones, or every file outside a git repository). Needs a PyAppify launcher newer than v1.2.7. Without a git repository there are no updates and archives get no updater cmd; app_version (or the workflow tag) names the packaged version.
+    required: false
+    type: boolean
+    default: true
+
+  version:
+    description: PyAppify release tag. Defaults to the latest stable tag. Pin v2.0.1 and Python client 1.0.29 to include a direct launcher in portable packages.
     required: false
   
   build_exe_only:
     description: if enabled, will only build the build the exe and you can use the output exe-path to sign it. and the PyAppify action again to use the signed exe.
+    required: false
+    type: boolean
+    default: false
+
+  build_setup:
+    description: Build one offline setup executable per profile. With package_update and a compatible 2.x launcher and Python client, also build a separate -http-update.exe installer for each profile. At least one of build_setup, package_zip or package_update must be true, except in build_exe_only mode.
+    required: false
+    type: boolean
+    default: true
+
+  add_version_name:
+    description: if enabled, will add the app version (the pushed git tag without its name prefix and leading v) to the setup exe and archive names, e.g. xxx-setup-1.1.0.exe or xxx-setup-1.1.0-beta.1.exe. Without a pushed tag it is the newest version tag reachable from the checkout, else the checkout's short commit hash (with a warning) instead of failing.
+    required: false
+    type: boolean
+    default: false
+
+  package_zip:
+    description: Create one portable archive per profile with Python, the app and a run CMD. The 2.x launcher also includes the app EXE.
+    required: false
+    type: boolean
+    default: false
+
+  package_zip_format:
+    description: archive format of the package_zip output, '7z' (solid LZMA2, much smaller, needs Windows 11 23H2+ or 7-Zip to open) or 'zip'
+    required: false
+    default: '7z'
+
+  strip_python:
+    description: Strip tests, idlelib and turtledemo from the bundled Python. Set to false if the app imports a package's tests folder. Git installers retain pip. HTTP installers and their matching ZIPs omit pip, ensurepip and Dulwich independently of this option.
+    required: false
+    type: boolean
+    default: true
+
+  package_zip_updater:
+    description: if enabled, each package_zip archive also gets a <app name>-updater.cmd that opens the pyappify update window (pick a version, read its notes, choose the pip mirror, update and restart the app). Needs the app to depend on pyappify[standalone] 1.0.20 or newer (Python 3.10+); otherwise it is skipped with a warning
+    required: false
+    type: boolean
+    default: true
+
+  package_update:
+    description: Build update packages per profile, for updates without git and pip. pyappify_dist gets <name>-<platform>-<profile>-update.json (the index) and a full zip; upload both to the release. pyappify downloads just the changed files from the full zip with HTTP range requests (GitHub, MirrorChyan and most HTTP servers support them). The zip is laid out like the portable archive (a <name> folder with the cmds and the app under data/apps/<name>). Archives then get a <name>-updater.cmd that applies them. Sources (GitHub releases by default, any HTTP folder, MirrorChyan) are set under update.sources in pyappify.yml. Needs pyappify 1.0.28 or newer in the app, in site-packages or inlined into the app folder.
     required: false
     type: boolean
     default: false
@@ -29,6 +76,12 @@ outputs:
 
   exe-folder:
     description: The tauri exe's folder location
+
+  release-notes:
+    description: Markdown notes for the packaged version. The version's CHANGELOG.md entry (merged with the prereleases since the previous release) when it has one, otherwise the commit subjects since the previous version. Without version tags, the 30 most recent commits as '- <short hash> <subject>'.
+
+  release-notes-path:
+    description: Path of pyappify_release_notes.md holding release-notes, for the release step's body_path. Written outside pyappify_dist so it is not uploaded as an asset.
 
 runs:
   using: 'node20'

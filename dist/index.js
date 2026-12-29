@@ -2,7 +2,7 @@ require('./sourcemap-register.js');/******/ (() => { // webpackBootstrap
 /******/ 	var __webpack_modules__ = ({
 
 /***/ 7299:
-/***/ ((module) => {
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 function replaceExactStringValues(value, from, to) {
     if (typeof value === 'string') {
@@ -34,13 +34,471 @@ function prepareTauriConfig(contents, appName, version) {
     config = replaceExactStringValues(config, 'pyappify', appName);
     config = replaceExactStringValues(config, '0.0.1', version.replace(/^v/, ''));
     config.mainBinaryName = getMainBinaryName(appName);
+    // Solid LZMA is Tauri's default; set it so the dictionary size below always applies.
+    config.bundle = config.bundle || {};
+    config.bundle.windows = config.bundle.windows || {};
+    config.bundle.windows.nsis = { ...config.bundle.windows.nsis, compression: 'lzma' };
 
     return `${JSON.stringify(config, null, 2)}\n`;
 }
 
+// NSIS compresses with an 8 MB LZMA dictionary by default, too small to find the
+// repeats across a Python install. 64 MB shrinks offline installers for about 700 MB
+// of RAM while building and 64 MB while installing.
+const NSIS_DICT_SIZE_MB = 64;
+const NSIS_SET_COMPRESSOR = /^([ \t]*)SetCompressor \/SOLID "\{\{compression\}\}"[ \t]*$/m;
+
+// Returns the installer template with the dictionary size set, or null when the
+// template has no SetCompressor line to add it after.
+function prepareNsisTemplate(contents) {
+    if (contents.includes('SetCompressorDictSize')) return contents;
+    const match = contents.match(NSIS_SET_COMPRESSOR);
+    if (!match) return null;
+    const eol = contents.includes('\r\n') ? '\r\n' : '\n';
+    const indent = match[1];
+    const lines = [
+        `${indent}!if "{{compression}}" == "lzma"`,
+        `${indent}  SetCompressorDictSize ${NSIS_DICT_SIZE_MB}`,
+        `${indent}!endif`,
+    ];
+    const end = match.index + match[0].length;
+    return contents.slice(0, end) + eol + lines.join(eol) + contents.slice(end);
+}
+
+function getInstallerFileName(baseName, version) {
+    if (!version) {
+        return `${baseName}.exe`;
+    }
+    return `${baseName}-${version.replace(/^v/, '')}.exe`;
+}
+
+// Tauri's bundler writes the bundle type into the main binary (the __TAURI_BUNDLE_TYPE_VAR_UNK
+// marker, for its updater plugin) while it builds each installer. That breaks a signature made
+// before bundling, as in build_exe_only + signing. Setting the marker to NSIS right after the
+// build makes the bundler (2.x) find nothing to patch: it only logs a warning and leaves the
+// signed exe as it is. Returns whether the marker was set.
+const BUNDLE_TYPE_UNSET = Buffer.from('__TAURI_BUNDLE_TYPE_VAR_UNK');
+const BUNDLE_TYPE_NSIS = Buffer.from('__TAURI_BUNDLE_TYPE_VAR_NSS');
+
+function presetNsisBundleType(exePath) {
+    const data = (__nccwpck_require__(9896).readFileSync)(exePath);
+    const index = data.indexOf(BUNDLE_TYPE_UNSET);
+    if (index < 0) return false;
+    BUNDLE_TYPE_NSIS.copy(data, index);
+    (__nccwpck_require__(9896).writeFileSync)(exePath, data);
+    return true;
+}
+
 module.exports = {
+    getInstallerFileName,
+    presetNsisBundleType,
     getMainBinaryName,
+    NSIS_DICT_SIZE_MB,
+    prepareNsisTemplate,
     prepareTauriConfig,
+};
+
+
+/***/ }),
+
+/***/ 3008:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+// extra_files: paths in the app directory (often git-ignored data such as model
+// weights) that are put into the prepared working folder as is, outside the
+// app's git repository. The launcher keeps untracked files in working across
+// updates, so they stay in place after an update.
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+const { getProfileValue } = __nccwpck_require__(4250);
+
+// The profile's extra_files (inherited from the first profile) as a list of
+// '/'-separated paths relative to appDir. Rejects paths outside appDir and
+// paths that do not exist.
+function getExtraFiles(profiles, profile, appDir = '.') {
+    const value = getProfileValue(profiles, profile, 'extra_files');
+    if (value === undefined || value === null || value === '') return [];
+    const list = Array.isArray(value) ? value : [value];
+    const root = path.resolve(appDir);
+    return list.map(entry => {
+        if (typeof entry !== 'string' || !entry.trim()) {
+            throw new Error(`extra_files of profile ${profile.name} must be a list of paths, got ${JSON.stringify(entry)}.`);
+        }
+        const resolved = path.resolve(root, entry.trim());
+        const relative = path.relative(root, resolved);
+        if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+            throw new Error(`extra_files entry '${entry}' must be inside the app directory.`);
+        }
+        if (!fs.existsSync(resolved)) {
+            throw new Error(`extra_files entry '${entry}' does not exist in ${root}.`);
+        }
+        return relative.split(path.sep).join('/');
+    });
+}
+
+// Hard-links (or copies, across volumes) one file over target.
+function placeFile(source, target, stats) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.rmSync(target, { force: true });
+    try {
+        fs.linkSync(source, target);
+    } catch {
+        fs.copyFileSync(source, target);
+    }
+    stats.files++;
+    stats.bytes += fs.statSync(source).size;
+}
+
+function placeTree(source, target, stats) {
+    const entry = fs.statSync(source);
+    if (entry.isDirectory()) {
+        for (const child of fs.readdirSync(source)) {
+            placeTree(path.join(source, child), path.join(target, child), stats);
+        }
+    } else if (entry.isFile()) {
+        placeFile(source, target, stats);
+    }
+}
+
+// Puts every entry of extraFiles from appDir into workingDir at the same
+// relative path. Files are hard-linked when possible, so large models are
+// not copied. Returns { files, bytes }.
+function placeExtraFiles(appDir, workingDir, extraFiles) {
+    const stats = { files: 0, bytes: 0 };
+    for (const entry of extraFiles) {
+        placeTree(path.join(appDir, entry), path.join(workingDir, entry), stats);
+    }
+    return stats;
+}
+
+module.exports = { getExtraFiles, placeExtraFiles };
+
+
+/***/ }),
+
+/***/ 30:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+const fs = __nccwpck_require__(3024);
+const path = __nccwpck_require__(6760);
+
+// Keep the original builder output intact for the Git installer. Filter before
+// hashing so a later full or incremental ZIP cannot restore the update tools.
+function stageHttpApp(source, target) {
+    fs.cpSync(source, target, {
+        recursive: true,
+        filter(file) {
+            const rel = path.relative(source, file).replaceAll('\\', '/');
+            if (/^(repo|\.update|update-settings\.json)$/i.test(rel) || /(^|\/)\.git$/i.test(rel)) return false;
+            if (/^python\/Lib\/ensurepip$/i.test(rel)) return false;
+            if (/^python\/Lib\/site-packages\/(?:pip|dulwich)(?:-[\w.+-]+\.(?:dist|egg)-info)?$/i.test(rel)) return false;
+            if (/^python\/Scripts\/(?:pip[\d.]*|dulwich|git)(?:-script)?(?:\.exe|\.cmd|\.bat|\.py)?$/i.test(rel)) return false;
+            return true;
+        },
+    });
+}
+
+// NSIS uses the product name as its install directory and uninstall key.
+// Keep the launcher basename unchanged: that identifies data/apps/<name>.
+async function withHttpSetup(tauriDir, appName, commands, bundle) {
+    const appDir = path.join(tauriDir, 'data', 'apps', appName);
+    const config = {
+        productName: appName + '-http-update',
+        identifier: appName + '.http-update',
+        mainBinaryName: appName,
+        bundle: { resources: ['data', ...Object.keys(commands)] },
+    };
+    const created = [];
+    const write = (file, data) => {
+        fs.writeFileSync(file, data, { flag: 'wx' });
+        created.push(file);
+    };
+    try {
+        // Installer-only state must stay outside the update manifest and ZIP.
+        write(path.join(appDir, 'pyappify-http-setup.json'), '{}\n');
+        for (const [name, contents] of Object.entries(commands)) {
+            write(path.join(tauriDir, name), contents);
+        }
+        const file = path.resolve(tauriDir, 'pyappify-http.conf.json');
+        write(file, JSON.stringify(config));
+        await bundle(file);
+    } finally {
+        for (const file of created) fs.rmSync(file, { force: true });
+    }
+}
+
+module.exports = { stageHttpApp, withHttpSetup };
+
+
+/***/ }),
+
+/***/ 8977:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+const crypto = __nccwpck_require__(6982);
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+// pip's console script launchers (python/Scripts/*.exe) are an exe stub, a
+// shebang line and a zip holding __main__.py. The zip records the install
+// time, so every build changes every launcher and the dist-info RECORD files
+// that hash them, and update packages carry them all. Giving the zip entries
+// a fixed time makes unchanged launchers identical from build to build.
+
+const FIXED_DOS_DATE = (0 << 9) | (1 << 5) | 1; // 1980-01-01
+const FIXED_DOS_TIME = 0;
+const EOCD = 0x06054b50;
+const CENTRAL = 0x02014b50;
+const LOCAL = 0x04034b50;
+
+// Set every entry time in the zip at the end of `buffer`; true when it changed.
+function fixZipTimes(buffer) {
+    const min = Math.max(0, buffer.length - 0xffff - 22);
+    let eocd = -1;
+    for (let i = buffer.length - 22; i >= min; i--) {
+        if (buffer.readUInt32LE(i) === EOCD) { eocd = i; break; }
+    }
+    if (eocd < 0) return false;
+    const count = buffer.readUInt16LE(eocd + 10);
+    const cdSize = buffer.readUInt32LE(eocd + 12);
+    const cdOffset = buffer.readUInt32LE(eocd + 16);
+    // Offsets count from the zip's start, which follows the stub and shebang.
+    const zipStart = eocd - cdSize - cdOffset;
+    if (zipStart < 0) return false;
+    let changed = false;
+    const setTime = (timeAt) => {
+        if (buffer.readUInt16LE(timeAt) !== FIXED_DOS_TIME || buffer.readUInt16LE(timeAt + 2) !== FIXED_DOS_DATE) {
+            buffer.writeUInt16LE(FIXED_DOS_TIME, timeAt);
+            buffer.writeUInt16LE(FIXED_DOS_DATE, timeAt + 2);
+            changed = true;
+        }
+    };
+    let at = zipStart + cdOffset;
+    for (let n = 0; n < count; n++) {
+        if (at + 46 > buffer.length || buffer.readUInt32LE(at) !== CENTRAL) return changed;
+        const local = zipStart + buffer.readUInt32LE(at + 42);
+        if (local + 30 <= buffer.length && buffer.readUInt32LE(local) === LOCAL) {
+            setTime(at + 12);
+            setTime(local + 10);
+        }
+        at += 46 + buffer.readUInt16LE(at + 28) + buffer.readUInt16LE(at + 30) + buffer.readUInt16LE(at + 32);
+    }
+    return changed;
+}
+
+function recordHash(buffer) {
+    return 'sha256=' + crypto.createHash('sha256').update(buffer).digest('base64')
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function sitePackagesDirs(pythonDir) {
+    return [path.join(pythonDir, 'Lib', 'site-packages')].concat(
+        fs.existsSync(path.join(pythonDir, 'lib'))
+            ? fs.readdirSync(path.join(pythonDir, 'lib'))
+                .filter(name => name.startsWith('python'))
+                .map(name => path.join(pythonDir, 'lib', name, 'site-packages'))
+            : [],
+    ).filter(dir => fs.existsSync(dir));
+}
+
+// Recent distlib stubs resolve <launcher_dir> relative to the EXE, even
+// when the process starts in a different directory. Leave other stubs alone.
+function relocate(buffer, binary) {
+    let start = 0;
+    if (binary) {
+        if (!buffer.includes(Buffer.from('<launcher_dir>\\', 'utf16le'))) return buffer;
+        const zip = buffer.indexOf(Buffer.from('PK\x03\x04', 'latin1'));
+        if (zip < 0) return buffer;
+        start = buffer.lastIndexOf('#!', zip);
+        if (start < 0 || buffer.indexOf(10, start) !== zip - 1) return buffer;
+    } else if (buffer[0] !== 35 || buffer[1] !== 33) return buffer;
+    const end = buffer.indexOf(10, start);
+    if (end < 0 || end - start > 32768) return buffer;
+    const line = buffer.toString('utf8', start, end);
+    const match = /^#!"?(?:[a-z]:[\\/]|\\\\)[^\r\n"]*[\\/](pythonw?\.exe)"?([ \t].*)?\r?$/i.exec(line);
+    if (!match) return buffer;
+    const exe = match[1].toLowerCase();
+    const interpreter = binary ? '<launcher_dir>\\..\\' + exe : '/usr/bin/env ' + exe.slice(0, -4);
+    return Buffer.concat([buffer.subarray(0, start), Buffer.from('#!' + interpreter + (match[2] || '')), buffer.subarray(end)]);
+}
+
+// Fix the zip times of python/Scripts/*.exe launchers and the RECORD lines
+// that hash them. Returns how many launchers changed.
+function normalizeLaunchers(pythonDir) {
+    const scriptsDir = path.join(pythonDir, 'Scripts');
+    if (!fs.existsSync(scriptsDir)) return 0;
+    const hashes = new Map();
+    for (const name of fs.readdirSync(scriptsDir)) {
+        const binary = name.toLowerCase().endsWith('.exe');
+        const file = path.join(scriptsDir, name);
+        if (!fs.statSync(file).isFile()) continue;
+        const buffer = fs.readFileSync(file);
+        const fixed = binary && fixZipTimes(buffer);
+        const output = relocate(buffer, binary);
+        if (!fixed && output === buffer) continue;
+        fs.writeFileSync(file, output);
+        hashes.set(path.resolve(file).toLowerCase(), [recordHash(output), String(output.length)]);
+    }
+    if (!hashes.size) return 0;
+    for (const site of sitePackagesDirs(pythonDir)) {
+        for (const name of fs.readdirSync(site)) {
+            const record = path.join(site, name, 'RECORD');
+            if (!name.endsWith('.dist-info') || !fs.existsSync(record)) continue;
+            const text = fs.readFileSync(record, 'utf8');
+            let edited = false;
+            const lines = text.split('\n').map(line => {
+                const parts = line.replace(/\r$/, '').split(',');
+                if (parts.length < 3) return line;
+                const hash = hashes.get(path.resolve(site, parts[0]).toLowerCase());
+                if (!hash || (parts[1] === hash[0] && parts[2] === hash[1])) return line;
+                edited = true;
+                return [parts[0], ...hash].join(',') + (line.endsWith('\r') ? '\r' : '');
+            });
+            if (edited) fs.writeFileSync(record, lines.join('\n'));
+        }
+    }
+    return hashes.size;
+}
+
+module.exports = { fixZipTimes, normalizeLaunchers };
+
+
+/***/ }),
+
+/***/ 2285:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+// Packaging without a git repository: the launcher always sets an app up by
+// cloning a repo, so the action snapshots the app's local files into a
+// one-commit repository and points the setup at it instead of git_url.
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+// Top-level names never copied into the snapshot.
+const SKIPPED_NAMES = new Set([
+    '.git', '.venv', 'venv', 'node_modules', '__pycache__',
+    'pyappify_dist', 'pyappify_release_notes.md',
+]);
+const SNAPSHOT_GIT_CONFIG = [
+    '-c', 'user.name=pyappify', '-c', 'user.email=pyappify@localhost',
+    '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=',
+];
+
+// True when the app is packaged from its local files: use_git_url is false,
+// or no profile in pyappify.yml sets a git_url.
+function usesLocalSource(config, useGitUrl) {
+    return !useGitUrl || !(config.profiles || []).some(profile => profile && profile.git_url);
+}
+
+function isSkipped(relativePath, excluded = []) {
+    return relativePath.split('/').some(part => SKIPPED_NAMES.has(part)) ||
+        excluded.some(dir => relativePath === dir || relativePath.startsWith(`${dir}/`));
+}
+
+// The folders of dirs inside sourceDir, '/'-separated, such as a local build's p/.
+function excludedDirs(sourceDir, dirs) {
+    return dirs.map(dir => path.relative(path.resolve(sourceDir), path.resolve(dir)).split(path.sep).join('/'))
+        .filter(dir => dir && !dir.startsWith('..') && !path.isAbsolute(dir));
+}
+
+function walkFiles(root, excluded, relative = '', files = []) {
+    for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
+        const child = relative ? `${relative}/${entry.name}` : entry.name;
+        if (isSkipped(child, excluded)) continue;
+        if (entry.isDirectory()) walkFiles(root, excluded, child, files);
+        else if (entry.isFile()) files.push(child);
+    }
+    return files;
+}
+
+// The files to package, '/'-separated and relative to sourceDir: in a git work
+// tree its tracked and untracked files minus ignored ones, otherwise every file.
+async function listSourceFiles(exec, sourceDir, excludeDirs = []) {
+    const excluded = excludedDirs(sourceDir, excludeDirs);
+    let stdout = '';
+    const code = await exec('git', ['-C', sourceDir, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+        ignoreReturnCode: true,
+        silent: true,
+        listeners: { stdout: data => (stdout += data.toString()) },
+    });
+    if (code !== 0) return walkFiles(sourceDir, excluded).sort();
+    const files = stdout.split('\0').filter(Boolean)
+        .filter(file => !isSkipped(file, excluded))
+        // Skips deleted files, submodules and symlinks.
+        .filter(file => {
+            try {
+                return fs.lstatSync(path.join(sourceDir, file)).isFile();
+            } catch {
+                return false;
+            }
+        });
+    return [...new Set(files)].sort();
+}
+
+// pyappify.yml as packaged from local files: no git_url, so the launcher uses the
+// bundled repository without fetching, and no keep_releases.
+function stripGitSource(config) {
+    const { keep_releases: _keepReleases, ...rest } = config;
+    return {
+        ...rest,
+        profiles: (config.profiles || []).map(({ git_url: _gitUrl, ...profile }) => profile),
+    };
+}
+
+function hasGitSource(config) {
+    return 'keep_releases' in config || (config.profiles || []).some(profile => profile && 'git_url' in profile);
+}
+
+// Commits the files of sourceDir into a new bare repository at snapshotDir,
+// tagged with version when given. replacements maps a file to the content
+// committed in its place. Returns the number of files committed.
+async function createSourceSnapshot(exec, { sourceDir, snapshotDir, appName, version, replacements = {}, excludeDirs = [] }) {
+    const files = await listSourceFiles(exec, sourceDir, [...excludeDirs, snapshotDir]);
+    if (!files.length) throw new Error(`No files to package in ${path.resolve(sourceDir)}.`);
+    fs.rmSync(snapshotDir, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(snapshotDir), { recursive: true });
+    const pathspecFile = `${snapshotDir}-files.txt`;
+    fs.writeFileSync(pathspecFile, files.join('\0'));
+    const git = (args, options = {}) => exec('git', [
+        ...SNAPSHOT_GIT_CONFIG,
+        `--git-dir=${path.resolve(snapshotDir)}`, `--work-tree=${path.resolve(sourceDir)}`,
+        ...args,
+    ], { silent: true, ...options });
+    try {
+        await exec('git', ['init', '-q', '--bare', '--initial-branch=main', snapshotDir], { silent: true });
+        await git(['add', '-f', `--pathspec-from-file=${path.resolve(pathspecFile)}`, '--pathspec-file-nul']);
+        for (const [file, content] of Object.entries(replacements)) {
+            if (!files.includes(file)) continue;
+            fs.writeFileSync(pathspecFile, content);
+            let blob = '';
+            await git(['hash-object', '-w', path.resolve(pathspecFile)], {
+                listeners: { stdout: data => (blob += data.toString()) },
+            });
+            await git(['update-index', '--cacheinfo', `100644,${blob.trim()},${file}`]);
+        }
+        await git(['commit', '-q', '--no-verify', '-m', version ? `${appName} ${version}` : appName]);
+        if (version) await git(['tag', version]);
+    } finally {
+        fs.rmSync(pathspecFile, { force: true });
+    }
+    return files.length;
+}
+
+// pyappify.yml for the headless setup: every profile clones the snapshot. The
+// snapshot has one commit, so keep_releases (a shallow clone) does not apply.
+function buildLocalSetupConfig(config, snapshotDir) {
+    const url = path.resolve(snapshotDir).replace(/\\/g, '/');
+    const stripped = stripGitSource(config);
+    return { ...stripped, profiles: stripped.profiles.map(profile => ({ ...profile, git_url: url })) };
+}
+
+module.exports = {
+    buildLocalSetupConfig,
+    createSourceSnapshot,
+    hasGitSource,
+    listSourceFiles,
+    stripGitSource,
+    usesLocalSource,
 };
 
 
@@ -61890,6 +62348,1052 @@ ZipStream.prototype.finalize = function() {
 
 /***/ }),
 
+/***/ 4250:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+const PYTHON_ENVS_TO_CLEAR = [
+    'PYTHONHOME',
+    'PYTHONPATH',
+    'PYTHONSTARTUP',
+    'PYTHONUSERBASE',
+    'PYTHONEXECUTABLE',
+    'VIRTUAL_ENV',
+    'CONDA_PREFIX',
+    'CONDA_DEFAULT_ENV',
+];
+
+const CLEAR_LAUNCHER = [
+    'PYAPPIFY_EXECUTABLE', 'PYAPPIFY_VERSION', 'PYAPPIFY_PID', 'PYAPPIFY_PACKAGE_DIR',
+    'PYAPPIFY_APP_JSON_PATH', 'PYAPPIFY_UPGRADEABLE', 'PYAPPIFY_PACKAGE_ROOT',
+    'PYAPPIFY_RUN_CMD', 'PYAPPIFY_APP_NAME', 'PYAPPIFY_PYTHON_TEST',
+].map(name => 'set "' + name + '="');
+const CLEAR_UPDATE = ['PYAPPIFY_APP_VERSION', 'PYAPPIFY_APP_STARTING_VERSION', 'PYAPPIFY_UPDATE_NOTE']
+    .map(name => 'set "' + name + '="');
+
+function getProfileValue(profiles, profile, key) {
+    if (profile[key] !== undefined && profile[key] !== null && profile[key] !== '') return profile[key];
+    const first = profiles[0] || {};
+    return first[key];
+}
+
+// pyappify.yml spells the profile's PYTHONPATH key in upper case, as the launcher reads it.
+function getProfilePythonPath(profiles, profile) {
+    return getProfileValue(profiles, profile, 'PYTHONPATH') || '';
+}
+
+const PACKAGE_FORMATS = ['7z', 'zip'];
+
+function getPackageFormat(input) {
+    const format = (input || '7z').trim().toLowerCase();
+    if (!PACKAGE_FORMATS.includes(format)) {
+        throw new Error(`package_zip_format must be one of ${PACKAGE_FORMATS.join(', ')}, got '${input}'`);
+    }
+    return format;
+}
+
+function getZipPackageFileName(appName, platform, profileName, version, format = 'zip') {
+    const base = `${appName}-${platform}-${profileName}`;
+    return version ? `${base}-${version.replace(/^v/, '')}.${format}` : `${base}.${format}`;
+}
+
+// Removes every __pycache__ directory under dir; Python regenerates them on first import.
+function removePycache(dir) {
+    let removed = 0;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.name === '__pycache__') {
+            fs.rmSync(full, { recursive: true, force: true });
+            removed++;
+        } else {
+            removed += removePycache(full);
+        }
+    }
+    return removed;
+}
+
+// Stdlib folders an app never imports: the IDLE editor and the turtle demos.
+const UNUSED_STDLIB_DIRS = ['idlelib', 'turtledemo'];
+const TEST_DIR_NAMES = new Set(['test', 'tests']);
+const TEST_FILE = /^(test_.*|.*_test|conftest)\.py$/i;
+
+function dirSize(dir) {
+    let bytes = 0;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        bytes += entry.isDirectory() ? dirSize(full) : fs.lstatSync(full).size;
+    }
+    return bytes;
+}
+
+// A test or tests folder holding test modules, like the stdlib's test package or
+// numpy/_core/tests. A folder of that name without test modules may be app data.
+function isTestSuite(dir) {
+    return fs.readdirSync(dir, { withFileTypes: true }).some(entry => entry.isFile() && TEST_FILE.test(entry.name));
+}
+
+function removeTestSuites(dir, result) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const full = path.join(dir, entry.name);
+        if (TEST_DIR_NAMES.has(entry.name.toLowerCase()) && isTestSuite(full)) {
+            result.bytes += dirSize(full);
+            result.dirs++;
+            fs.rmSync(full, { recursive: true, force: true });
+        } else {
+            removeTestSuites(full, result);
+        }
+    }
+}
+
+// Removes what a packaged app does not run from its Python install (pythonDir is
+// apps/<name>/python): test suites in the stdlib and site-packages, idlelib and
+// turtledemo. pip, setuptools, ensurepip, headers and *.dist-info stay, so updates
+// can still install packages. Returns the folders removed and their size.
+function stripPython(pythonDir) {
+    const result = { dirs: 0, bytes: 0 };
+    const libDir = path.join(pythonDir, 'Lib');
+    if (!fs.existsSync(libDir)) return result;
+    for (const name of UNUSED_STDLIB_DIRS) {
+        const full = path.join(libDir, name);
+        if (!fs.existsSync(full)) continue;
+        result.bytes += dirSize(full);
+        result.dirs++;
+        fs.rmSync(full, { recursive: true, force: true });
+    }
+    removeTestSuites(libDir, result);
+    return result;
+}
+
+// Mirrors pyappify's find_script_or_executable: working dir first, then python/Scripts (with extensions).
+// Returns a path relative to the package root (the folder containing the .cmd), using backslashes.
+function resolveMainScript(dataDir, appName, mainScript) {
+    const appBase = path.join(dataDir, 'apps', appName);
+    const candidates = [
+        ['working', mainScript],
+        ['python', 'Scripts', mainScript],
+        ...['.exe', '.bat', '.cmd', '.ps1', ''].map(ext => ['python', 'Scripts', `${mainScript}${ext}`]),
+    ];
+    for (const parts of candidates) {
+        if (fs.existsSync(path.join(appBase, ...parts)) && fs.statSync(path.join(appBase, ...parts)).isFile()) {
+            return ['data', 'apps', appName, ...parts].join('\\').replace(/\//g, '\\');
+        }
+    }
+    throw new Error(`Main script '${mainScript}' not found in ${path.join(appBase, 'working')} or ${path.join(appBase, 'python', 'Scripts')}`);
+}
+
+function buildRunCmd({ appName, profileName, scriptRelPath, pythonPath, appVersion, admin = false, usePythonw = false }) {
+    const appBase = `%~dp0data\\apps\\${appName}`;
+    const isPy = scriptRelPath.toLowerCase().endsWith('.py');
+    const target = `"%~dp0${scriptRelPath}"`;
+    const pythonExe = `"${appBase}\\python\\${usePythonw ? 'pythonw.exe' : 'python.exe'}"`;
+    const invocation = isPy ? `${pythonExe} ${target} %*` : `${target} %*`;
+    // pythonw: detach with start so the console closes immediately; otherwise run in this console.
+    const command = usePythonw ? `start "" ${invocation}` : invocation;
+    const lines = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal',
+    ];
+    if (admin) {
+        // Relaunch elevated via UAC when not already admin. Paths/args go through env vars to avoid quoting issues.
+        const windowStyle = usePythonw ? ' -WindowStyle Hidden' : '';
+        lines.push(
+            'fltmc >nul 2>&1',
+            'if errorlevel 1 (',
+            '    set "PYAPPIFY_SELF=%~f0"',
+            '    set "PYAPPIFY_ARGS=%*"',
+            `    powershell -NoProfile -WindowStyle Hidden -Command "$a=$env:PYAPPIFY_ARGS; if ($a) { Start-Process -FilePath $env:PYAPPIFY_SELF -Verb RunAs${windowStyle} -ArgumentList $a } else { Start-Process -FilePath $env:PYAPPIFY_SELF -Verb RunAs${windowStyle} }"`,
+            '    exit /b',
+            ')',
+        );
+    }
+    lines.push(...CLEAR_LAUNCHER);
+    if (!appVersion) {
+        // Only a package updater relaunching this installation can pass restart state.
+        lines.push('if /i not "%PYAPPIFY_RESTART_DIR%"=="' + appBase + '" (',
+            ...CLEAR_UPDATE.map(line => '    ' + line), ')');
+    } else {
+        lines.push(...CLEAR_UPDATE);
+    }
+    lines.push('set "PYAPPIFY_RESTART_DIR="');
+    lines.push(...PYTHON_ENVS_TO_CLEAR.map(name => `set "${name}="`));
+    if (pythonPath) lines.push(`set "PYTHONPATH=${pythonPath}"`);
+    if (appVersion) {
+        lines.push(`set "PYAPPIFY_APP_VERSION=${appVersion}"`);
+        lines.push(`set "PYAPPIFY_APP_STARTING_VERSION=${appVersion}"`);
+    }
+    lines.push(
+        `set "PYAPPIFY_APP_PROFILE=${profileName}"`,
+        `set "PYAPPIFY_APP_JSON_PATH=${appBase}\\app.json"`,
+        'set "PYAPPIFY_UPGRADEABLE=0"',
+        'set "PYTHONIOENCODING=utf-8"',
+        'set "PYTHONUNBUFFERED=1"',
+        'set "PYTHONNOUSERSITE=1"',
+        `cd /d "${appBase}\\working"`,
+        command,
+        usePythonw ? 'exit /b 0' : 'exit /b %ERRORLEVEL%',
+    );
+    return lines.join('\r\n') + '\r\n';
+}
+
+function getUpdaterCmdName(appName) {
+    return `${appName}-updater.cmd`;
+}
+
+// The updater window ships with pyappify 1.0.20+ (pyappify/updater_ui.py) and needs Dulwich to read the repo.
+// Returns '' when the bundled Python can run it, otherwise the reason it cannot.
+function checkUpdaterSupport(dataDir, appName) {
+    const sitePackages = path.join(dataDir, 'apps', appName, 'python', 'Lib', 'site-packages');
+    if (!fs.existsSync(path.join(sitePackages, 'pyappify', 'updater_ui.py'))) {
+        return 'the bundled Python has no pyappify package with the updater window (pyappify 1.0.20 or newer)';
+    }
+    if (!fs.existsSync(path.join(sitePackages, 'dulwich'))) {
+        return 'the bundled Python has no Dulwich; depend on "pyappify[standalone]" (Python 3.10+)';
+    }
+    if (!fs.existsSync(path.join(dataDir, 'apps', appName, 'repo'))) {
+        return `no app repository at ${path.join(dataDir, 'apps', appName, 'repo')}`;
+    }
+    return '';
+}
+
+// Python run by the updater cmd. It must not contain ", %, ^, &, |, < or > so it survives cmd.exe quoting.
+// It writes the session the window reads (and deletes): the app's repo and profile, and how to restart
+// the app afterwards (the run cmd). The window detects the current version from the repo itself.
+const UPDATER_SESSION_SCRIPT = [
+    'import json,os,sys,tempfile',
+    'from pyappify import updater_ui',
+    'e=os.environ',
+    'r=e[\'PYAPPIFY_PACKAGE_ROOT\']',
+    'n=e[\'PYAPPIFY_APP_NAME\']',
+    'f,p=tempfile.mkstemp(prefix=\'pyappify-updater-\',suffix=\'.json\')',
+    'os.write(f,json.dumps(dict(repo_path=os.path.join(r,\'data\',\'apps\',n,\'repo\'),app_name=n,app_profile=e[\'PYAPPIFY_APP_PROFILE\'],relaunch=dict(argv=[e.get(\'ComSpec\',\'cmd.exe\'),\'/c\',os.path.join(r,e[\'PYAPPIFY_RUN_CMD\'])],cwd=r,pythonpath=None))).encode(\'utf-8\'))',
+    'os.close(f)',
+    'sys.exit(updater_ui.main([\'--session\',p]))',
+].join(';');
+
+function buildUpdaterCmd({ appName, profileName, runCmdName }) {
+    const appBase = `%~dp0data\\apps\\${appName}`;
+    const lines = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal',
+        ...PYTHON_ENVS_TO_CLEAR.map(name => `set "${name}="`),
+        ...CLEAR_LAUNCHER,
+        ...CLEAR_UPDATE,
+        `set "PYAPPIFY_RESTART_DIR=${appBase}"`,
+        'set "PYAPPIFY_PACKAGE_ROOT=%~dp0"',
+        `set "PYAPPIFY_APP_NAME=${appName}"`,
+        `set "PYAPPIFY_APP_PROFILE=${profileName}"`,
+        `set "PYAPPIFY_RUN_CMD=${runCmdName}"`,
+        'set "PYTHONIOENCODING=utf-8"',
+        'set "PYTHONNOUSERSITE=1"',
+        // Never start inside repo or working: the updater may move or rewrite them.
+        `cd /d "${appBase}"`,
+        `start "" "${appBase}\\python\\pythonw.exe" -c "${UPDATER_SESSION_SCRIPT}"`,
+        'exit /b 0',
+    ];
+    return lines.join('\r\n') + '\r\n';
+}
+
+// The updater cmd of archives with update packages: a console that shows the newest version
+// and its notes, downloads its package and restarts the app through the run cmd.
+// inlinedPyappify: pyappify's source lives in working, not site-packages.
+function buildPackageUpdaterCmd({ appName, profileName, runCmdName, inlinedPyappify = false }) {
+    const appBase = `%~dp0data\\apps\\${appName}`;
+    const lines = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal',
+        ...PYTHON_ENVS_TO_CLEAR.map(name => `set "${name}="`),
+        ...CLEAR_LAUNCHER,
+        ...CLEAR_UPDATE,
+        `set "PYAPPIFY_RESTART_DIR=${appBase}"`,
+        `set "PYAPPIFY_APP_PROFILE=${profileName}"`,
+        'set "PYTHONIOENCODING=utf-8"',
+        'set "PYTHONNOUSERSITE=1"',
+        ...(inlinedPyappify ? [`set "PYTHONPATH=${appBase}\\working"`] : []),
+        // Never start inside working: the update replaces its files.
+        `cd /d "${appBase}"`,
+        `"${appBase}\\python\\python.exe" -c "from pyappify.package_update import main; raise SystemExit(main())" --run-cmd "%~dp0${runCmdName}" %*`,
+        'if errorlevel 1 pause',
+        'exit /b %ERRORLEVEL%',
+    ];
+    return lines.join('\r\n') + '\r\n';
+}
+
+function readPreparedAppVersion(dataDir, appName) {
+    const appJsonPath = path.join(dataDir, 'apps', appName, 'app.json');
+    if (!fs.existsSync(appJsonPath)) return '';
+    try {
+        return JSON.parse(fs.readFileSync(appJsonPath, 'utf8')).current_version || '';
+    } catch {
+        return '';
+    }
+}
+
+// Model weights and archives barely compress: stored as is, they zip many times faster.
+const STORED_EXTENSIONS = new Set([
+    '.pth', '.pt', '.bin', '.safetensors', '.ckpt', '.onnx', '.gguf', '.npz',
+    '.zip', '.7z', '.gz', '.xz', '.bz2', '.zst', '.whl',
+]);
+
+function isStoredInZip(name) {
+    return STORED_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
+
+// cmdFiles: [{ name, content }] written next to data in the package root.
+function createZipPackage(archiver, dataDir, cmdFiles, zipFilePath, appName) {
+    return new Promise((resolve, reject) => {
+        const output = fs.createWriteStream(zipFilePath);
+        const archive = archiver('zip', { zlib: { level: 9 } });
+        output.on('close', resolve);
+        output.on('error', reject);
+        archive.on('error', reject);
+        archive.pipe(output);
+        archive.directory(dataDir, `${appName}/data`, entry => (isStoredInZip(entry.name) ? { ...entry, store: true } : entry));
+        for (const { name, content } of cmdFiles) archive.append(content, { name: `${appName}/${name}` });
+        archive.finalize();
+    });
+}
+
+// Packs <parentDir>/<appName>/data and the cmdFiles into a solid LZMA2 7z,
+// keeping <appName> as the root folder (7z stores the relative paths as given).
+async function create7zPackage(exec, sevenZip, parentDir, appName, cmdFiles, archivePath) {
+    const cmdPaths = [];
+    for (const { name, content } of cmdFiles) {
+        const cmdPath = path.join(parentDir, appName, name);
+        // The signed EXE already exists and is reused across profiles.
+        if (name === appName + '.exe') continue;
+        fs.writeFileSync(cmdPath, content);
+        cmdPaths.push(cmdPath);
+    }
+    try {
+        // exec parses its first argument as a command line: quote a path with spaces
+        // (C:\Program Files\7-Zip\7z.exe) so it stays one executable.
+        await exec(`"${sevenZip}"`, [
+            'a', '-t7z', '-mx=7', '-ms=on', '-mmt=on', '-bsp0', '-bso0',
+            path.resolve(archivePath),
+            path.join(appName, 'data'),
+            ...cmdFiles.map(({ name }) => path.join(appName, name)),
+        ], { cwd: parentDir });
+    } finally {
+        for (const cmdPath of cmdPaths) fs.rmSync(cmdPath, { force: true });
+    }
+}
+
+module.exports = {
+    PACKAGE_FORMATS,
+    buildRunCmd,
+    buildPackageUpdaterCmd,
+    buildUpdaterCmd,
+    checkUpdaterSupport,
+    create7zPackage,
+    createZipPackage,
+    getPackageFormat,
+    getProfilePythonPath,
+    getProfileValue,
+    getUpdaterCmdName,
+    getZipPackageFileName,
+    isStoredInZip,
+    removePycache,
+    readPreparedAppVersion,
+    resolveMainScript,
+    stripPython,
+};
+
+
+/***/ }),
+
+/***/ 6521:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+// Release notes for the packaged app version, like the update notes of the
+// PyAppify launcher and pyappify-python: the app's CHANGELOG.md entries when the
+// version has one, otherwise the commit messages since the previous version.
+const { changelogVersion, compareKeys, isReleaseKey, versionKey } = __nccwpck_require__(3547);
+
+const CHANGELOG_FILE = 'CHANGELOG.md';
+const MAX_COMMIT_LINES = 50;
+// Without version tags, an app's versions are its most recent commits, named by short hash.
+const RECENT_COMMITS = 30;
+const SHORT_HASH_LENGTH = 7;
+
+// { version: [note, ...] } for each `## <version>` section, parsed as the launcher does:
+// `- ` or `* ` starts a note, an indented line continues it, everything else is ignored.
+function parseChangelog(text) {
+    const notes = new Map();
+    let current = null;
+    for (const rawLine of (text || '').replace(/^﻿/, '').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (rawLine.startsWith('## ')) {
+            const words = line.slice(3).split(/\s+/).filter(Boolean);
+            if (words.length) {
+                const key = changelogVersion(words[0]);
+                if (!notes.has(key)) notes.set(key, []);
+                current = notes.get(key);
+            } else {
+                current = null;
+            }
+        } else if (rawLine.startsWith('# ')) {
+            current = null;
+        } else if (current === null || !line || line.startsWith('#')) {
+            continue;
+        } else if (line.startsWith('- ') || line.startsWith('* ')) {
+            current.push(line.slice(2).trim());
+        } else if ((rawLine[0] === ' ' || rawLine[0] === '\t') && current.length) {
+            current[current.length - 1] = `${current[current.length - 1]} ${line}`;
+        }
+    }
+    return notes;
+}
+
+// The version tags after `previous` up to and including `version`, newest first.
+// A release looks back to the previous release, a prerelease to the previous version tag.
+function versionsSince(tags, version) {
+    const target = versionKey(version);
+    if (!target) return { versions: [version], previous: '' };
+    const releaseOnly = isReleaseKey(target);
+    const sorted = tags
+        .map(tag => ({ tag, key: versionKey(tag) }))
+        .filter(item => item.key && compareKeys(item.key, target) <= 0)
+        .sort((a, b) => compareKeys(b.key, a.key));
+    const versions = [version];
+    let previous = '';
+    for (const { tag, key } of sorted) {
+        if (compareKeys(key, target) === 0) continue;
+        if (releaseOnly && !isReleaseKey(key)) {
+            versions.push(tag);
+            continue;
+        }
+        previous = tag;
+        break;
+    }
+    return { versions, previous };
+}
+
+// The changelog notes of `versions` (newest first), repeated notes once; null when
+// `version` itself has no entry.
+function changelogNotes(changelogText, version, versions) {
+    const changelog = parseChangelog(changelogText);
+    if (!changelog.has(changelogVersion(version))) return null;
+    const notes = [];
+    for (const item of versions) {
+        for (const note of changelog.get(changelogVersion(item)) || []) {
+            if (note && !notes.includes(note)) notes.push(note);
+        }
+    }
+    return notes;
+}
+
+// Unique non-empty commit subject lines, newest first.
+function commitNotes(logOutput) {
+    const notes = [];
+    for (const line of logOutput.split(/\r?\n/)) {
+        const text = line.trim();
+        if (text && !notes.includes(text)) notes.push(text);
+        if (notes.length >= MAX_COMMIT_LINES) break;
+    }
+    return notes;
+}
+
+function formatNotes(notes) {
+    return notes.length ? notes.map(note => `- ${note}`).join('\n') + '\n' : '';
+}
+
+// Markdown release notes for `version` from the app repository at `repoDir`.
+async function buildReleaseNotes(exec, repoDir, version) {
+    const git = async (args) => {
+        let stdout = '';
+        const code = await exec('git', ['-C', repoDir, ...args], {
+            silent: true,
+            ignoreReturnCode: true,
+            listeners: { stdout: data => (stdout += data.toString()) },
+        });
+        return code === 0 ? stdout : null;
+    };
+
+    const tags = ((await git(['tag', '--list'])) || '').split(/\r?\n/).map(tag => tag.trim()).filter(Boolean);
+    const { versions, previous } = versionsSince(tags, version);
+
+    const changelogText = await git(['show', `${version}:${CHANGELOG_FILE}`]);
+    const fromChangelog = changelogText === null ? null : changelogNotes(changelogText, version, versions);
+    if (fromChangelog) return { source: 'changelog', previous, notes: formatNotes(fromChangelog) };
+
+    const range = previous ? `${previous}..${version}` : version;
+    const log = await git(['log', '--no-merges', '--format=%s', range]);
+    return { source: 'commits', previous, notes: formatNotes(commitNotes(log || '')) };
+}
+
+// Notes for an app without version tags, whose versions are its commits (as in the
+// launcher): the `count` most recent commits at HEAD, `- <short hash> <subject>`.
+async function recentCommitNotes(exec, repoDir, count = RECENT_COMMITS) {
+    let stdout = '';
+    const code = await exec('git', [
+        '-C', repoDir, 'log', `-${count}`, `--format=%h %s`, `--abbrev=${SHORT_HASH_LENGTH}`, 'HEAD',
+    ], {
+        silent: true,
+        ignoreReturnCode: true,
+        listeners: { stdout: data => (stdout += data.toString()) },
+    });
+    const lines = code === 0 ? stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [];
+    return { source: 'recent commits', previous: '', notes: formatNotes(lines) };
+}
+
+module.exports = {
+    CHANGELOG_FILE,
+    RECENT_COMMITS,
+    SHORT_HASH_LENGTH,
+    buildReleaseNotes,
+    recentCommitNotes,
+    changelogNotes,
+    changelogVersion,
+    commitNotes,
+    parseChangelog,
+    versionsSince,
+};
+
+
+/***/ }),
+
+/***/ 453:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+function getSetupVersion(input, env = process.env) {
+    return input || (env.GITHUB_REF_TYPE === 'tag' ? env.GITHUB_REF_NAME : '') || '';
+}
+
+async function setupProfile(exec, executable, profile, appName, appDistDir, version) {
+    const args = ['-c', 'setup', '-p', profile];
+    if (version) args.push('--setup-version', version);
+    // From appDistDir, so the launcher's logs folder stays out of the app's own folder.
+    await exec(path.resolve(executable), args, { cwd: appDistDir });
+
+    if (version) {
+        const configPath = path.join(appDistDir, 'data', 'apps', appName, 'app.json');
+        const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        if (!config.installed || config.current_version !== version) {
+            throw new Error(
+                `Setup for ${profile} requested ${version} but prepared ${config.current_version}. ` +
+                'Use PyAppify v1.2.4 or newer, including when reusing a release executable.',
+            );
+        }
+    }
+}
+
+// Moves a directory, copying when it crosses drives (rename fails with EXDEV).
+function moveDir(from, to) {
+    fs.rmSync(to, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    try {
+        fs.renameSync(from, to);
+    } catch (error) {
+        if (error.code !== 'EXDEV') throw error;
+        fs.cpSync(from, to, { recursive: true });
+        fs.rmSync(from, { recursive: true, force: true });
+    }
+}
+
+// The launcher keeps pip's download cache in <appDistDir>/cache, which is
+// deleted after every profile. Lending it a persistent cache for the setup
+// lets later profiles and later local builds reuse the downloads.
+async function withPersistentCache(persistentDir, appDistDir, run) {
+    const launcherCache = path.join(appDistDir, 'cache');
+    if (persistentDir && fs.existsSync(persistentDir)) moveDir(persistentDir, launcherCache);
+    try {
+        return await run();
+    } finally {
+        if (persistentDir && fs.existsSync(launcherCache)) moveDir(launcherCache, persistentDir);
+    }
+}
+
+module.exports = { getSetupVersion, moveDir, setupProfile, withPersistentCache };
+
+
+/***/ }),
+
+/***/ 9631:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+// Trims the app repository bundled into installers and packages to the
+// releases kept by pyappify.yml's `keep_releases`, like the PyAppify launcher
+// does for its own clones: other tags and branches are deleted and history
+// older than the oldest kept release is cut off (a shallow repository).
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+const { compareKeys, isReleaseKey, versionKey } = __nccwpck_require__(3547);
+
+const KEEP_RELEASES_CONFIG_KEY = 'pyappify.keepreleases';
+
+// The `keep` newest releases and the prereleases newer than the oldest of
+// them, newest first. With fewer releases than `keep`, every version tag.
+function selectKeptTags(tags, keep) {
+    const versions = tags
+        .map(tag => ({ tag, key: versionKey(tag) }))
+        .filter(item => item.key)
+        .sort((a, b) => compareKeys(b.key, a.key) || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+    const kept = [];
+    let releases = 0;
+    for (const { tag, key } of versions) {
+        if (releases >= keep) break;
+        if (isReleaseKey(key)) releases++;
+        kept.push(tag);
+    }
+    return kept;
+}
+
+// pyappify.yml's top-level keep_releases as a positive integer, else null (keep all).
+function getKeepReleases(config) {
+    const value = config && config.keep_releases;
+    if (value === undefined || value === null || value === '') return null;
+    const keep = Number(value);
+    if (!Number.isInteger(keep) || keep <= 0) {
+        throw new Error(`keep_releases must be a positive integer, got '${value}'`);
+    }
+    return keep;
+}
+
+// Commits whose parents are cut off when keeping only `commits` and the history
+// between them: the commits reachable from them but not from the parents of
+// `oldest`, whose parents are not all in that set.
+function findShallowRoots(revListParents) {
+    const parentsOf = new Map();
+    for (const line of revListParents.split('\n')) {
+        const [commit, ...parents] = line.trim().split(/\s+/).filter(Boolean);
+        if (commit) parentsOf.set(commit, parents);
+    }
+    const roots = [];
+    for (const [commit, parents] of parentsOf) {
+        if (parents.some(parent => !parentsOf.has(parent))) roots.push(commit);
+    }
+    return { commits: parentsOf, roots };
+}
+
+function dirSize(dir) {
+    let size = 0;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        size += entry.isDirectory() ? dirSize(full) : fs.statSync(full).size;
+    }
+    return size;
+}
+
+async function trimRepo(exec, repoDir, keep, log = () => {}) {
+    const git = async (args, options = {}) => {
+        let stdout = '';
+        await exec('git', ['-C', repoDir, ...args], {
+            silent: true,
+            ...options,
+            listeners: { stdout: data => (stdout += data.toString()) },
+        });
+        return stdout;
+    };
+
+    const sizeBefore = dirSize(repoDir);
+    await git(['config', KEEP_RELEASES_CONFIG_KEY, String(keep)]);
+
+    // refname, object, and the commit an annotated tag points to.
+    const refs = (await git(['for-each-ref', '--format=%(refname) %(objectname) %(*objectname)']))
+        .split('\n')
+        .map(line => line.trim().split(' '))
+        .filter(parts => parts[0]);
+    const tagCommits = new Map(
+        refs
+            .filter(([ref]) => ref.startsWith('refs/tags/'))
+            .map(([ref, object, peeled]) => [ref.slice('refs/tags/'.length), peeled || object]),
+    );
+    const kept = selectKeptTags([...tagCommits.keys()], keep);
+    if (kept.length === 0) {
+        log(`No version tags in ${repoDir}; keeping the repository as is.`);
+        return { trimmed: false };
+    }
+
+    const head = (await git(['rev-parse', 'HEAD'])).trim();
+    const keptSet = new Set(kept);
+    for (const [tag, commit] of tagCommits) {
+        if (commit === head) keptSet.add(tag);
+    }
+
+    // Detach HEAD so deleting branches leaves it valid.
+    await git(['update-ref', '--no-deref', 'HEAD', head]);
+    const deletions = refs
+        .map(([ref]) => ref)
+        .filter(ref => !(ref.startsWith('refs/tags/') && keptSet.has(ref.slice('refs/tags/'.length))))
+        .map(ref => `delete ${ref}\n`)
+        .join('');
+    if (deletions) await git(['update-ref', '--stdin'], { input: Buffer.from(deletions) });
+
+    const oldest = tagCommits.get(kept[kept.length - 1]);
+    const oldestParents = (await git(['rev-list', '--parents', '-n', '1', oldest])).trim().split(/\s+/).slice(1);
+    const keptCommits = [...new Set([head, ...[...keptSet].map(tag => tagCommits.get(tag))])];
+    if (oldestParents.length > 0) {
+        const { commits, roots } = findShallowRoots(
+            await git(['rev-list', '--parents', ...keptCommits, '--not', ...oldestParents]),
+        );
+        const shallowPath = path.join(repoDir, 'shallow');
+        const existing = fs.existsSync(shallowPath)
+            ? fs.readFileSync(shallowPath, 'utf8').split('\n').map(s => s.trim()).filter(Boolean)
+            : [];
+        const shallow = [...new Set([...roots, ...existing.filter(commit => commits.has(commit))])].sort();
+        fs.writeFileSync(shallowPath, shallow.map(commit => `${commit}\n`).join(''));
+    }
+
+    await git(['reflog', 'expire', '--expire=now', '--all']);
+    await git(['gc', '--prune=now', '--quiet']);
+    const sizeAfter = dirSize(repoDir);
+    log(
+        `Kept ${keptSet.size} tag(s) (${keep} releases) in ${repoDir}: ` +
+        `${(sizeBefore / 1048576).toFixed(1)} MB -> ${(sizeAfter / 1048576).toFixed(1)} MB`,
+    );
+    return { trimmed: true, kept: [...keptSet], sizeBefore, sizeAfter };
+}
+
+module.exports = { findShallowRoots, getKeepReleases, selectKeptTags, trimRepo };
+
+
+/***/ }),
+
+/***/ 5810:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+// Update packages: the app as a full zip, laid out like the portable archive, and an index
+// naming it, for updates without git and pip. The client is pyappify-python's
+// package_update / package_apply, which reads the changed files from the full zip with
+// range requests, or applies MirrorChyan's incremental packages derived from the full zips.
+//
+// Each version has pyappify-package.json at the app folder's root: version, update
+// sources and the size and sha256 of every file.
+const crypto = __nccwpck_require__(6982);
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+const PACKAGE_FILE = 'pyappify-package.json';
+const FORMAT = 1;
+// Never part of an update: launcher state, git data, the client's own state.
+const EXCLUDED_TOP_LEVEL = new Set(['repo', 'app.json', '.update', 'update-settings.json', PACKAGE_FILE]);
+const SOURCE_TYPES = ['github', 'http', 'mirrorchyan'];
+// Model weights and archives barely compress: stored as is, they zip many times faster.
+const STORED_EXTENSIONS = new Set([
+    '.pth', '.pt', '.bin', '.safetensors', '.ckpt', '.onnx', '.gguf', '.npz',
+    '.zip', '.7z', '.gz', '.xz', '.bz2', '.zst', '.whl',
+]);
+
+function sha256File(filePath, buffer = Buffer.alloc(1024 * 1024)) {
+    const hash = crypto.createHash('sha256');
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        let read;
+        while ((read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, read));
+    } finally {
+        fs.closeSync(fd);
+    }
+    return hash.digest('hex');
+}
+
+// { 'python/python.exe': { size, sha256 }, ... } for every file of the app folder, sorted.
+function buildManifest(appDir) {
+    const buffer = Buffer.alloc(1024 * 1024);
+    const files = {};
+    const walk = (dir, rel) => {
+        const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const entry of entries) {
+            const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+            if (!rel && EXCLUDED_TOP_LEVEL.has(entry.name)) continue;
+            if (entry.name === '__pycache__') continue;
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(full, relPath);
+            else if (entry.isFile()) files[relPath] = { size: fs.statSync(full).size, sha256: sha256File(full, buffer) };
+        }
+    };
+    walk(appDir, '');
+    return files;
+}
+
+function packageBaseName(appName, platform, profileName) {
+    return `${appName}-${platform}-${profileName}`;
+}
+
+// A version as it may appear in a file name (tags such as app/v1.2 hold a slash).
+function fileVersion(version) {
+    return String(version).replace(/[\\/:*?"<>|\s]/g, '_');
+}
+
+function packageNames(appName, platform, profileName) {
+    const base = packageBaseName(appName, platform, profileName);
+    return {
+        index: `${base}-update.json`,
+        full: version => `${base}-full-${fileVersion(version)}.zip`,
+    };
+}
+
+// owner/name of a GitHub URL, else ''.
+function githubRepository(url) {
+    const match = /github\.com[/:]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url || ''));
+    return match ? `${match[1]}/${match[2]}` : '';
+}
+
+// The update block of pyappify.yml for a profile (its own update, else the top-level one),
+// checked; sources default to the GitHub repository. Profiles do not inherit the first
+// profile's update: each profile's packages are separate downloads.
+function getUpdateConfig(config, repository, profile = {}) {
+    const block = profile.update && typeof profile.update === 'object' ? profile.update : config.update;
+    const update = block && typeof block === 'object' ? block : {};
+    const sources = Array.isArray(update.sources) ? update.sources : [];
+    const checked = sources.map((source, index) => {
+        if (!source || typeof source !== 'object') throw new Error(`update.sources[${index}] must be a mapping`);
+        const type = String(source.type || 'github').toLowerCase();
+        if (!SOURCE_TYPES.includes(type)) {
+            throw new Error(`update.sources[${index}].type must be one of ${SOURCE_TYPES.join(', ')}, got '${source.type}'`);
+        }
+        if (type === 'http' && !source.url) throw new Error(`update.sources[${index}] (http) needs url`);
+        if (type === 'mirrorchyan' && !source.rid) throw new Error(`update.sources[${index}] (mirrorchyan) needs rid`);
+        if (type === 'github' && !source.repo && !repository) {
+            throw new Error(`update.sources[${index}] (github) needs repo: no GitHub repository was detected`);
+        }
+        return { ...source, type };
+    });
+    if (!checked.length) {
+        if (!repository) throw new Error("package_update needs update.sources in pyappify.yml: no GitHub repository was detected");
+        checked.push({ type: 'github' });
+    }
+    return { sources: checked };
+}
+
+function createPackageMeta({ appName, profileName, platform, version, repository, update, files, python }) {
+    return {
+        format: FORMAT,
+        app: appName,
+        profile: profileName,
+        platform,
+        version,
+        repository: repository || '',
+        index_name: packageNames(appName, platform, profileName).index,
+        python: python || '',
+        update,
+        files,
+    };
+}
+
+// Zips the files `rels` of appDir plus `extra` ({ name: string content }) with paths relative to appDir.
+// App files go under prefix (data/apps/<name>/), as in the archive; extra names are from the zip's root.
+function createUpdateZip(archiver, appDir, prefix, rels, extra, zipPath) {
+    return new Promise((resolve, reject) => {
+        const output = fs.createWriteStream(zipPath);
+        const archive = archiver('zip', { zlib: { level: 9 } });
+        output.on('close', resolve);
+        output.on('error', reject);
+        archive.on('error', reject);
+        archive.pipe(output);
+        for (const rel of rels) {
+            const store = STORED_EXTENSIONS.has(path.extname(rel).toLowerCase());
+            archive.file(path.join(appDir, ...rel.split('/')), { name: prefix + rel, store });
+        }
+        for (const [name, content] of Object.entries(extra)) archive.append(content, { name });
+        archive.finalize();
+    });
+}
+
+function describeFile(filePath) {
+    return { file: path.basename(filePath), size: fs.statSync(filePath).size, sha256: sha256File(filePath) };
+}
+
+// Writes pyappify-package.json into appDir and the full zip and index into distDir. Returns the
+// files written. fullExtra: { name from the zip's root: content } added outside the file list,
+// such as the cmds that run the app from the unpacked full package.
+async function buildUpdatePackages(archiver, { appDir, distDir, meta, notes, log, fullExtra = {} }) {
+    const names = packageNames(meta.app, meta.platform, meta.profile);
+    const metaJson = `${JSON.stringify(meta, null, 2)}\n`;
+    // In one top folder named after the app, like the portable archive.
+    const top = `${meta.app}/`;
+    const prefix = `${top}data/apps/${meta.app}/`;
+    fs.writeFileSync(path.join(appDir, PACKAGE_FILE), metaJson);
+    const written = [];
+
+    const fullPath = path.join(distDir, names.full(meta.version));
+    const extra = Object.fromEntries(Object.entries(fullExtra).map(([name, content]) => [top + name, content]));
+    await createUpdateZip(archiver, appDir, prefix, [...Object.keys(meta.files), PACKAGE_FILE], extra, fullPath);
+    const full = describeFile(fullPath);
+    written.push(fullPath);
+    log(`Full update package ${full.file}: ${(full.size / 1024 ** 2).toFixed(1)} MB.`);
+
+    const indexPath = path.join(distDir, names.index);
+    const index = { format: FORMAT, app: meta.app, profile: meta.profile, platform: meta.platform, version: meta.version, notes: notes || '', full };
+    fs.writeFileSync(indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    written.push(indexPath);
+    return written;
+}
+
+// Where the app imports a pyappify that applies update packages in a top folder
+// (<name>/data/apps/<name>, PACKAGE_LAYOUT 2, 1.0.28+): 'site-packages', 'working' (its source
+// copied into the app, as ok-script's inline_ok_requirements does) or ''.
+function clientLocation(appDir) {
+    // main.py imports working/pyappify before site-packages when both exist.
+    for (const [source, parent] of [
+        ['working', path.join(appDir, 'working')],
+        ['site-packages', path.join(appDir, 'python', 'Lib', 'site-packages')],
+    ]) {
+        const dir = path.join(parent, 'pyappify');
+        if (fs.existsSync(path.join(dir, '__init__.py')) || fs.existsSync(path.join(dir, 'package_apply.py'))) {
+            return { source, dir };
+        }
+    }
+    return null;
+}
+
+function findPackageUpdateSupport(appDir) {
+    const client = clientLocation(appDir);
+    if (!client) return '';
+    const file = path.join(client.dir, 'package_apply.py');
+    const match = fs.existsSync(file) && /^PACKAGE_LAYOUT = (\d+)/m.exec(fs.readFileSync(file, 'utf8'));
+    return match && Number(match[1]) >= 2 ? client.source : '';
+}
+
+function supportsPortableLauncher(appDir, packageUpdate) {
+    const client = clientLocation(appDir);
+    if (!client) return !packageUpdate;
+    const file = path.join(client.dir, 'package_update.py');
+    if (!fs.existsSync(file)) return false;
+    const code = fs.readFileSync(file, 'utf8');
+    const api = /^PORTABLE_LAUNCHER_API = (\d+)/m.exec(code);
+    // 1.0.29b1 predates the explicit capability.
+    return api ? Number(api[1]) >= 1 : /^def install_portable_launcher\(/m.test(code);
+}
+
+// '' when the app can apply update packages, otherwise why not.
+function checkPackageUpdateSupport(appDir) {
+    return findPackageUpdateSupport(appDir)
+        ? ''
+        : 'neither the bundled Python nor the app folder has pyappify with update-package support (pyappify 1.0.28 or newer)';
+}
+
+module.exports = {
+    supportsPortableLauncher,
+    PACKAGE_FILE,
+    buildManifest,
+    buildUpdatePackages,
+    checkPackageUpdateSupport,
+    findPackageUpdateSupport,
+    createPackageMeta,
+    fileVersion,
+    getUpdateConfig,
+    githubRepository,
+    packageNames,
+};
+
+
+/***/ }),
+
+/***/ 3547:
+/***/ ((module) => {
+
+// Version tags, parsed and ordered the same way as the PyAppify launcher
+// (src-tauri/src/git.rs, src/versions.ts) and pyappify-python (pyappify/versions.py).
+//
+//   [prefix] [v] N[.N[.N[.N]]] [prerelease word [number]]
+//
+// - prefix: a name ending in "-", "_" or "/", such as release-, app-v or app/; ignored for ordering.
+// - one to four number parts; missing parts count as 0 (v1.2 == v1.2.0). A single number
+//   needs the v (v5, app-v5), so plain numbers, pr/7 and commit hashes are no versions.
+// - the prerelease word may follow with or without "-", "." or "_", and so may its number:
+//   1.2.3-beta.2, 1.2.3b2, 1.2.3rc1, 1.2.3-preview, 1.2.3.post1. Case does not matter.
+//   dev < alpha (a) < beta (b) < any other word < rc (c, pre, preview) < release < post.
+//   A missing prerelease number sorts before any number.
+const VERSION_RE = /^([A-Za-z][A-Za-z0-9_.-]*?[-_/])??([vV])?(\d+(?:\.\d+){0,3})(?:[-._]?([A-Za-z]+)(?:[-._]?(\d+))?)?$/;
+const OTHER_RANK = 3;
+const RELEASE_RANK = 5;
+const WORD_RANK = {
+    dev: 0,
+    alpha: 1, a: 1,
+    beta: 2, b: 2,
+    rc: 4, c: 4, pre: 4, preview: 4,
+    post: 6,
+};
+
+function parseVersion(tag) {
+    const match = VERSION_RE.exec(String(tag || ''));
+    if (!match) return null;
+    const [, prefix, v, numbers, rawWord, number] = match;
+    const parts = numbers.split('.').map(Number);
+    if (parts.length === 1 && !v) return null;
+    return { prefix: prefix || '', v: v || '', parts, word: rawWord ? rawWord.toLowerCase() : '', number };
+}
+
+// [n1, n2, n3, n4, rank, number, word] for a version tag, else null.
+function versionKey(tag) {
+    const parsed = parseVersion(tag);
+    if (!parsed) return null;
+    const parts = [...parsed.parts];
+    while (parts.length < 4) parts.push(0);
+    const rank = parsed.word ? (WORD_RANK[parsed.word] ?? OTHER_RANK) : RELEASE_RANK;
+    return [
+        ...parts,
+        rank,
+        parsed.number === undefined ? -1 : Number(parsed.number),
+        rank === OTHER_RANK ? parsed.word : '',
+    ];
+}
+
+function compareKeys(a, b) {
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] === b[i]) continue;
+        if (typeof a[i] === 'string') return a[i] < b[i] ? -1 : 1;
+        return a[i] - b[i];
+    }
+    return 0;
+}
+
+function isVersionTag(tag) {
+    return versionKey(tag) !== null;
+}
+
+// A release, or a post release.
+function isReleaseKey(key) {
+    return key[4] >= RELEASE_RANK;
+}
+
+function isReleaseVersion(tag) {
+    const key = versionKey(tag);
+    return key !== null && isReleaseKey(key);
+}
+
+// The version tags in `tags`, newest first; equal versions by name.
+function sortVersionTags(tags) {
+    return tags
+        .map(tag => ({ tag, key: versionKey(tag) }))
+        .filter(item => item.key)
+        .sort((a, b) => compareKeys(b.key, a.key) || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0))
+        .map(item => item.tag);
+}
+
+// The name a version has in a changelog heading: without brackets, name prefix or v,
+// so `## 1.3.0`, `## [v1.3.0]` and the tag release-v1.3.0 all match.
+function changelogVersion(version) {
+    const text = String(version).trim().replace(/^\[+|\]+$/g, '').trim();
+    const parsed = parseVersion(text);
+    if (parsed) return text.slice(parsed.prefix.length + parsed.v.length);
+    return /^[vV]\d/.test(text) ? text.slice(1) : text;
+}
+
+module.exports = {
+    changelogVersion,
+    compareKeys,
+    isReleaseKey,
+    isReleaseVersion,
+    isVersionTag,
+    sortVersionTags,
+    versionKey,
+};
+
+
+/***/ }),
+
 /***/ 2613:
 /***/ ((module) => {
 
@@ -72074,8 +73578,50 @@ const yaml = __nccwpck_require__(4281);
 const fs = __nccwpck_require__(9896);
 const path = __nccwpck_require__(6928);
 const archiver = __nccwpck_require__(9392);
-const http = __nccwpck_require__(4844);
-const { getMainBinaryName, prepareTauriConfig } = __nccwpck_require__(7299);
+const { stageHttpApp, withHttpSetup } = __nccwpck_require__(30);
+const { NSIS_DICT_SIZE_MB, getInstallerFileName, getMainBinaryName, prepareNsisTemplate, prepareTauriConfig, presetNsisBundleType } = __nccwpck_require__(7299);
+const { getSetupVersion, setupProfile, withPersistentCache } = __nccwpck_require__(453);
+const { getKeepReleases, trimRepo } = __nccwpck_require__(9631);
+const { getExtraFiles, placeExtraFiles } = __nccwpck_require__(3008);
+const { normalizeLaunchers } = __nccwpck_require__(8977);
+const { buildLocalSetupConfig, createSourceSnapshot, hasGitSource, stripGitSource, usesLocalSource } = __nccwpck_require__(2285);
+const { RECENT_COMMITS, SHORT_HASH_LENGTH, buildReleaseNotes, recentCommitNotes } = __nccwpck_require__(6521);
+const { changelogVersion, isVersionTag, sortVersionTags } = __nccwpck_require__(3547);
+const {
+    buildManifest,
+    buildUpdatePackages,
+    checkPackageUpdateSupport,
+    createPackageMeta,
+    findPackageUpdateSupport,
+    supportsPortableLauncher,
+    getUpdateConfig,
+    githubRepository,
+} = __nccwpck_require__(5810);
+const {
+    buildPackageUpdaterCmd,
+    buildRunCmd,
+    buildUpdaterCmd,
+    checkUpdaterSupport,
+    create7zPackage,
+    createZipPackage,
+    getPackageFormat,
+    getProfilePythonPath,
+    getProfileValue,
+    getUpdaterCmdName,
+    getZipPackageFileName,
+    readPreparedAppVersion,
+    removePycache,
+    resolveMainScript,
+    stripPython,
+} = __nccwpck_require__(4250);
+
+async function find7z() {
+    const onPath = await io.which('7z', false);
+    if (onPath) return onPath;
+    const fallback = path.join(process.env.ProgramFiles || 'C:\\Program Files', '7-Zip', '7z.exe');
+    if (fs.existsSync(fallback)) return fallback;
+    throw new Error("package_zip_format is '7z' but 7z was not found on PATH or in Program Files.");
+}
 
 async function setupPnpm() {
     core.startGroup('Setting up pnpm');
@@ -72092,7 +73638,7 @@ async function setupPnpm() {
 
 async function setupRust() {
     core.startGroup('Setting up Rust');
-    if (await io.which('cargo', true)) {
+    if (await io.which('cargo', false)) {
         core.info('Rust (cargo) is already installed. Skipping setup.');
         core.endGroup();
         return;
@@ -72130,27 +73676,27 @@ async function removeIfExists(directoryPath) {
     }
 }
 
-async function createZipArchive(sourceDir, zipFilePath, rootDirName) {
-    return new Promise((resolve, reject) => {
-        const output = fs.createWriteStream(zipFilePath);
-        const archive = archiver('zip', {
-            zlib: { level: 9 }
-        });
-
-        output.on('close', () => {
-            core.info(`Created zip archive: ${zipFilePath}`);
-            core.info(`createZipArchive finalize end: ${zipFilePath} ${sourceDir} ${rootDirName}`);
-            resolve();
-        });
-
-        output.on('error', err => reject(err));
-        archive.on('error', err => reject(err));
-
-        archive.pipe(output);
-        archive.directory(sourceDir, rootDirName);
-        core.info(`createZipArchive finalize start: ${zipFilePath} ${sourceDir} ${rootDirName}`);
-        archive.finalize();
-    });
+// Sets the LZMA dictionary size in the launcher's NSIS template before bundling. Runs on
+// every build, so a launcher reused from an earlier build gets it too.
+function prepareNsisCompression(buildDir) {
+    const srcTauri = path.join(buildDir, 'src-tauri');
+    const tauriConfPath = path.join(srcTauri, 'tauri.conf.json');
+    if (!fs.existsSync(tauriConfPath)) return;
+    const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
+    const nsis = (tauriConf.bundle && tauriConf.bundle.windows && tauriConf.bundle.windows.nsis) || {};
+    if (!nsis.template) {
+        core.info("The launcher uses Tauri's built-in NSIS template; keeping its default LZMA dictionary.");
+        return;
+    }
+    const templatePath = path.join(srcTauri, nsis.template);
+    const template = fs.readFileSync(templatePath, 'utf8');
+    const prepared = prepareNsisTemplate(template);
+    if (prepared === null) {
+        core.warning(`No SetCompressor line in ${templatePath}; installers keep NSIS's default 8 MB LZMA dictionary.`);
+        return;
+    }
+    if (prepared !== template) fs.writeFileSync(templatePath, prepared);
+    core.info(`NSIS installers use a ${NSIS_DICT_SIZE_MB} MB LZMA dictionary.`);
 }
 
 function allowPnpmBuildScripts(packageJsonPath) {
@@ -72168,64 +73714,81 @@ function allowPnpmBuildScripts(packageJsonPath) {
     core.info(`Allowed pnpm build scripts for: ${packageJson.pnpm.onlyBuiltDependencies.join(', ')}`);
 }
 
-async function downloadAndExtractRelease(useReleaseUrl, appName, platform, exeDestPath, targetReleasePath) {
-    core.startGroup('Downloading and extracting executable from release');
-    const token = process.env.GITHUB_TOKEN;
-    const headers = token ? { authorization: `token ${token}` } : undefined;
-    const client = new http.HttpClient('pyappify-action');
-    const releaseData = (await client.getJson(useReleaseUrl, headers)).result;
+async function gitOutput(args) {
+    let stdout = '';
+    const code = await exec.exec('git', args, {
+        ignoreReturnCode: true,
+        silent: true,
+        listeners: { stdout: (data) => (stdout += data.toString()) },
+    });
+    return code === 0 ? stdout : '';
+}
 
-    if (!releaseData || !releaseData.assets) {
-        throw new Error(`Could not fetch release data or assets from ${useReleaseUrl}`);
+// The version for add_version_name: the workflow tag, else the newest version tag
+// reachable from the checkout, else the checkout's short commit hash.
+async function getAppVersion() {
+    if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME) {
+        return process.env.GITHUB_REF_NAME;
     }
-
-    const assetName = `${appName}-${platform}.zip`;
-    const asset = releaseData.assets.find(a => a.name === assetName);
-
-    if (!asset) {
-        throw new Error(`Could not find asset named '${assetName}' in release ${useReleaseUrl}`);
+    const tags = (await gitOutput(['tag', '--merged', 'HEAD'])).split(/\r?\n/).map(tag => tag.trim()).filter(Boolean);
+    const [latestTag] = sortVersionTags(tags);
+    if (latestTag) return latestTag;
+    const commit = (await gitOutput(['rev-parse', `--short=${SHORT_HASH_LENGTH}`, 'HEAD'])).trim();
+    if (commit) {
+        core.warning(`add_version_name: no version tag found, naming files after commit ${commit}.`);
+        return commit;
     }
+    core.warning('add_version_name: no version tag or git commit found, leaving the version out of file names.');
+    return '';
+}
 
-    core.info(`Downloading asset: ${asset.name} from ${asset.browser_download_url}`);
-    const downloadedZipPath = await tc.downloadTool(asset.browser_download_url, undefined, token ? `token ${token}` : undefined);
-
-    core.info(`Extracting ${asset.name}`);
-    const tempExtractDir = path.join(path.dirname(exeDestPath), 'temp_extract');
-    await io.mkdirP(tempExtractDir);
-    const extractedPath = await tc.extractZip(downloadedZipPath, tempExtractDir);
-
-    const exeSuffix = platform === 'win32' ? '.exe' : '';
-    const appBinaryName = `${appName}${exeSuffix}`;
-    const exeSourcePath = path.join(extractedPath, appName, appBinaryName);
-
-    if (!fs.existsSync(exeSourcePath)) {
-        throw new Error(`Executable not found at expected path after extraction: ${exeSourcePath}`);
+// After a setup from the local snapshot: drop the snapshot's origin and the
+// profiles' git_url in app.json, both runner paths. Without them the launcher
+// uses the bundled repository and never fetches.
+async function detachLocalSource(dataDir, appName, repoPath) {
+    if (fs.existsSync(repoPath)) {
+        await exec.exec('git', ['-C', repoPath, 'remote', 'remove', 'origin'], { ignoreReturnCode: true, silent: true });
     }
+    const appJsonPath = path.join(dataDir, 'apps', appName, 'app.json');
+    if (!fs.existsSync(appJsonPath)) return;
+    const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf8'));
+    if (!Array.isArray(appJson.profiles)) return;
+    appJson.profiles = appJson.profiles.map(profile => ({ ...profile, git_url: '' }));
+    fs.writeFileSync(appJsonPath, JSON.stringify(appJson, null, 2));
+}
 
-    core.info(`Moving executable from ${exeSourcePath} to ${exeDestPath}`);
-    await io.mkdirP(path.dirname(exeDestPath));
-    await io.mkdirP(path.dirname(targetReleasePath));
-    await io.cp(exeSourcePath, targetReleasePath)
-    await io.mv(exeSourcePath, exeDestPath);
-    await io.rmRF(tempExtractDir);
-
-    core.info(`Executable successfully placed at ${exeDestPath}`);
-    core.endGroup();
+// owner/name of the app's GitHub repository: the workflow's, else a profile's git_url,
+// else the checkout's origin.
+async function getRepository(config) {
+    if (process.env.GITHUB_REPOSITORY) return process.env.GITHUB_REPOSITORY;
+    for (const profile of config.profiles || []) {
+        const repository = githubRepository(profile.git_url);
+        if (repository) return repository;
+    }
+    return githubRepository((await gitOutput(['remote', 'get-url', 'origin'])).trim());
 }
 
 async function run() {
     try {
-        const useRelease = core.getInput('use_release');
         const buildExeOnly = core.getBooleanInput('build_exe_only');
+        const buildSetup = core.getBooleanInput('build_setup');
+        const addVersionName = core.getBooleanInput('add_version_name');
+        const packageZip = core.getBooleanInput('package_zip');
+        const packageFormat = getPackageFormat(core.getInput('package_zip_format'));
+        const packageZipUpdater = core.getBooleanInput('package_zip_updater');
+        const useGitUrl = core.getBooleanInput('use_git_url');
+        const stripPythonInput = core.getBooleanInput('strip_python');
+        const packageUpdate = core.getBooleanInput('package_update');
+        if (!buildExeOnly && !buildSetup && !packageZip && !packageUpdate) {
+            throw new Error('At least one of build_setup, package_zip or package_update must be true.');
+        }
+        const sevenZip = !buildExeOnly && packageZip && packageFormat === '7z' ? await find7z() : null;
+        const setupVersion = getSetupVersion(core.getInput('app_version'));
         const buildDir = process.env.RUNNER_TEMP
             ? path.join(process.env.RUNNER_TEMP, 'p')
             : 'p';
-        core.info(`start running buildExeOnly:${buildExeOnly} useRelease:${useRelease}`);
+        core.info(`start running buildExeOnly:${buildExeOnly}`);
         core.info(`Using build directory: ${buildDir}`);
-
-        if (useRelease && buildExeOnly) {
-            throw new Error('use_release and build_exe_only cannot be used at the same time.');
-        }
 
         const distDir = 'pyappify_dist';
         await removeIfExists(distDir);
@@ -72235,6 +73798,11 @@ async function run() {
         const config = yaml.load(fs.readFileSync(configFile, 'utf8'));
         const appName = config.name;
         if (!appName || !config.profiles) throw new Error(`'name' or 'profiles' not found in ${configFile}.`);
+        const localSource = usesLocalSource(config, useGitUrl);
+        const keepReleases = localSource ? null : getKeepReleases(config);
+        const repository = packageUpdate ? await getRepository(config) : '';
+        // Checked up front, so a bad update block fails before the long build.
+        if (packageUpdate) for (const profile of config.profiles) getUpdateConfig(config, repository, profile);
 
         const appDistDir = path.join(distDir, appName);
         fs.mkdirSync(appDistDir, { recursive: true });
@@ -72259,7 +73827,7 @@ async function run() {
             } else {
                 core.info('Checking out the latest tag.');
                 let latestTag = '';
-                await exec.exec('git', ['describe', '--tags', '--abbrev=0'], {
+                await exec.exec('git', ['describe', '--tags', '--abbrev=0', '--exclude=*-*'], {
                     cwd: buildDir,
                     listeners: { stdout: (data) => (latestTag += data.toString()) },
                 });
@@ -72275,7 +73843,9 @@ async function run() {
             await setupRust();
 
             core.startGroup('Reading and preparing build');
-            fs.copyFileSync(configFile, path.join(buildDir, 'src-tauri', 'assets', configFile));
+            const embeddedConfigPath = path.join(buildDir, 'src-tauri', 'assets', configFile);
+            if (localSource) fs.writeFileSync(embeddedConfigPath, yaml.dump(stripGitSource(config)));
+            else fs.copyFileSync(configFile, embeddedConfigPath);
             if (fs.existsSync('icons')) {
                 const targetPath = path.join(buildDir, 'src-tauri', 'icons')
                 core.info(`icons folder exists copy to ${targetPath}`);
@@ -72306,23 +73876,21 @@ async function run() {
             core.endGroup();
             core.startGroup('Building application with Cargo');
             await exec.exec('pnpm', ['install'], { cwd: buildDir });
-            if (useRelease) {
-                await downloadAndExtractRelease(useRelease, appName, platform, exeDestPath, exeSourcePath);
-                core.endGroup();
-            } else {
-                await exec.exec('pnpm', ['tauri', 'build'], { cwd: buildDir });
-                core.endGroup();
-                if (buildExeOnly) {
-                    if (!fs.existsSync(exeSourcePath)) {
-                        throw new Error(`Binary not found at ${exeSourcePath} after build attempt.`);
-                    }
-                    const exeSourceFolder = path.dirname(exeSourcePath);
-                    core.setOutput('exe-path', exeSourcePath);
-                    core.setOutput('exe-folder', exeSourceFolder);
-                    core.info(`build_exe_only is true. Action finished. Exe path: ${exeSourcePath}`);
-                    return;
-                }
+            await exec.exec('pnpm', ['tauri', 'build', '--no-bundle'], { cwd: buildDir });
+            if (fs.existsSync(exeSourcePath) && presetNsisBundleType(exeSourcePath)) {
+                core.info('Set the bundle type to NSIS in the exe, so bundling leaves a signed exe unchanged.');
             }
+            core.endGroup();
+        }
+
+        if (buildExeOnly) {
+            if (!fs.existsSync(exeSourcePath)) {
+                throw new Error(`Binary not found at ${exeSourcePath} after build attempt.`);
+            }
+            core.setOutput('exe-path', exeSourcePath);
+            core.setOutput('exe-folder', path.dirname(exeSourcePath));
+            core.info(`build_exe_only is true. Action finished. Exe path: ${exeSourcePath}`);
+            return;
         }
 
         core.startGroup('Packaging application profiles');
@@ -72332,62 +73900,257 @@ async function run() {
 
         if (platform !== 'win32') fs.chmodSync(exeDestPath, '755');
 
-        const fileBuffer = fs.readFileSync(exeDestPath);
-        const hashSum = (__nccwpck_require__(6982).createHash)('sha256');
-        hashSum.update(fileBuffer);
-        const hex = hashSum.digest('hex');
-        const hashFilePath = path.join(distDir, `${platform}_sha256.txt`);
-        fs.writeFileSync(hashFilePath, hex);
-        core.info(`Created SHA256 hash file: ${hashFilePath}`);
+        // The second invocation of a signing build reuses the checkout and EXE.
+        // Keep 1.x builds on their original setup and archive paths.
+        const capsPath = path.join(buildDir, 'src-tauri', 'pyappify-capabilities.json');
+        const caps = fs.existsSync(capsPath) ? JSON.parse(fs.readFileSync(capsPath, 'utf8')) : {};
+        const useBuilder = platform === 'win32' && caps.profileBuilder === 1;
+        const canLaunch = platform === 'win32' && caps.portableLauncher === 1;
+        const builder = path.join(buildDir, 'src-tauri', 'target', 'release', 'pyappify-builder.exe');
+        if (useBuilder && !fs.existsSync(builder)) {
+            await exec.exec('cargo', ['build', '--release', '-p', 'pyappify-builder'], { cwd: path.join(buildDir, 'src-tauri') });
+        }
 
-        const baseZipFileName = `${appName}-${platform}.zip`;
-        await createZipArchive(appDistDir, path.join(distDir, baseZipFileName), appName);
+        // File names carry the version without the tag's name prefix and v (release-v1.2.0 -> 1.2.0).
+        const appVersion = addVersionName ? changelogVersion(setupVersion || await getAppVersion()) : '';
+        if (appVersion) core.info(`Adding version ${appVersion} to installer names`);
 
         core.info(`read profiles ${config.profiles}`);
 
-        core.startGroup('Creating online installer');
-        const tauriDataPath = path.join(buildDir, 'src-tauri', 'data')
-        await removeIfExists(tauriDataPath);
-        await io.mkdirP(tauriDataPath);
-        await exec.exec('pnpm', ['tauri', 'bundle'], { cwd: buildDir });
-        const nsisDirOnline = path.join(buildDir, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
-        const onlineInstallerFile = fs.readdirSync(nsisDirOnline).find(f => f.endsWith('.exe'));
-        if (!onlineInstallerFile) {
-            throw new Error(`Could not find the generated NSIS installer for the online setup in ${nsisDirOnline}`);
+        const tauriDataPath = path.join(buildDir, 'src-tauri', 'data');
+        let releaseNotes = null;
+        // Outside the app folder: a local run has no RUNNER_TEMP and builds in ./p.
+        const workDir = process.env.RUNNER_TEMP || (__nccwpck_require__(857).tmpdir)();
+        const snapshotDir = path.join(workDir, `pyappify_source_${appName}`);
+        if (localSource) {
+            core.startGroup('Snapshotting the local app files');
+            const count = await createSourceSnapshot(exec.exec, {
+                sourceDir: '.', snapshotDir, appName, version: setupVersion,
+                excludeDirs: [buildDir],
+                // The packaged pyappify.yml must not point the launcher back at git_url.
+                replacements: hasGitSource(config) ? { [configFile]: yaml.dump(stripGitSource(config)) } : {},
+            });
+            core.info(`Packaging ${count} local files instead of cloning a git repository` +
+                (setupVersion ? ` (version ${setupVersion}).` : '.'));
+            core.endGroup();
         }
-        const onlineInstallerName = `${appName}-${platform}-online-setup.exe`;
-        const onlineInstallerDest = path.join(distDir, onlineInstallerName);
-        await io.mv(path.join(nsisDirOnline, onlineInstallerFile), onlineInstallerDest);
-        core.info(`Created and moved online installer to ${onlineInstallerDest}`);
-        core.endGroup();
+        if (buildSetup) prepareNsisCompression(buildDir);
 
         for (const profile of config.profiles) {
             core.info(`Processing profile: ${profile.name}`);
 
-            await exec.exec(exeDestPath, ['-c', 'setup', '-p', profile.name]);
+            // The launcher reads a pyappify.yml next to its exe before its embedded one.
+            const setupConfigPath = path.join(appDistDir, configFile);
+            if (localSource) fs.writeFileSync(setupConfigPath, yaml.dump(buildLocalSetupConfig(config, snapshotDir)));
+            else if (useBuilder) fs.copyFileSync(configFile, setupConfigPath);
+            try {
+                // pip's downloads stay in the build folder, which local runs reuse.
+                await withPersistentCache(path.join(buildDir, 'cache'), appDistDir, () =>
+                    setupProfile(exec.exec, useBuilder ? builder : exeDestPath, profile.name, appName, appDistDir, setupVersion));
+            } finally {
+                fs.rmSync(setupConfigPath, { force: true });
+            }
 
             await removeIfExists(tauriDataPath);
 
             const generatedDataPath = path.join(appDistDir, 'data');
             if (fs.existsSync(generatedDataPath)) {
-                await io.mv(generatedDataPath, tauriDataPath);
-                core.info(`Moved data for profile ${profile.name} to ${tauriDataPath}`);
+                const removed = removePycache(generatedDataPath);
+                core.info(`Removed ${removed} __pycache__ folders from ${generatedDataPath}`);
             }
-
-            await exec.exec('pnpm', ['tauri', 'bundle'], { cwd: buildDir });
-
-            const nsisDir = path.join(buildDir, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
-            const files = fs.readdirSync(nsisDir);
-            const nsisInstallerFile = files.find(f => f.endsWith('.exe'));
-            if (!nsisInstallerFile) {
-                throw new Error(`Could not find the generated NSIS installer in ${nsisDir}`);
+            const bundledPythonPath = path.join(generatedDataPath, 'apps', appName, 'python');
+            if (stripPythonInput && fs.existsSync(bundledPythonPath)) {
+                const stripped = stripPython(bundledPythonPath);
+                core.info(`Stripped ${stripped.dirs} test and unused stdlib folders from ${bundledPythonPath}: ` +
+                    `${(stripped.bytes / 1024 ** 2).toFixed(1)} MB.`);
             }
-            const sourceInstallerPath = path.join(nsisDir, nsisInstallerFile);
+            if (fs.existsSync(bundledPythonPath)) {
+                const launchers = normalizeLaunchers(bundledPythonPath);
+                if (launchers) core.info(`Normalized ${launchers} Python script entry points.`);
+            }
+            const bundledRepoPath = path.join(generatedDataPath, 'apps', appName, 'repo');
+            if (localSource) await detachLocalSource(generatedDataPath, appName, bundledRepoPath);
+            const extraFiles = getExtraFiles(config.profiles, profile);
+            if (extraFiles.length) {
+                const workingPath = path.join(generatedDataPath, 'apps', appName, 'working');
+                const placed = placeExtraFiles('.', workingPath, extraFiles);
+                core.info(`Added extra_files ${extraFiles.join(', ')} to ${workingPath}: ` +
+                    `${placed.files} files, ${(placed.bytes / 1024 ** 3).toFixed(2)} GB.`);
+            }
+            // Read before trimming, which drops the older tags the notes look back to.
+            const preparedVersion = readPreparedAppVersion(generatedDataPath, appName);
+            if (!releaseNotes && fs.existsSync(bundledRepoPath)) {
+                if (isVersionTag(preparedVersion)) {
+                    releaseNotes = await buildReleaseNotes(exec.exec, bundledRepoPath, preparedVersion);
+                    core.info(`Release notes for ${preparedVersion} from ${releaseNotes.source}` +
+                        (releaseNotes.previous ? ` since ${releaseNotes.previous}` : ''));
+                } else {
+                    releaseNotes = await recentCommitNotes(exec.exec, bundledRepoPath);
+                    core.info(`No version tag prepared; release notes list the ${RECENT_COMMITS} most recent commits.`);
+                }
+            }
+            if (keepReleases && fs.existsSync(bundledRepoPath)) {
+                await trimRepo(exec.exec, bundledRepoPath, keepReleases, message => core.info(message));
+            }
+            const appDataPath = path.join(generatedDataPath, 'apps', appName);
+            const requested = canLaunch && (packageZip || packageUpdate);
+            const portable = requested && supportsPortableLauncher(appDataPath, packageUpdate);
+            if (requested && !portable) {
+                core.warning('This Python client cannot distinguish a portable EXE from an installed launcher. ' +
+                    'Keeping CMD-only archives. Pin pyappify[standalone]==1.0.29 to enable the portable EXE.');
+            }
+            const http = packageUpdate && portable && !!findPackageUpdateSupport(appDataPath);
+            const gitData = http ? path.join(distDir, '.git-setup-data') : generatedDataPath;
+            if (http) {
+                await io.mv(generatedDataPath, gitData);
+                stageHttpApp(path.join(gitData, 'apps', appName), appDataPath);
+            }
+            const commands = {};
+            const portableLauncher = path.join(appDataPath, 'pyappify-launcher.exe');
+            const portableMarker = path.join(appDataPath, 'pyappify-portable.json');
+            if (portable && packageUpdate) {
+                // Older updaters only write under data/apps/<name>. Include a
+                // verified copy so a CMD-only install can acquire the root EXE.
+                fs.copyFileSync(exeDestPath, portableLauncher);
+            } else if (portable && packageZip) {
+                fs.writeFileSync(portableMarker, '{}\n');
+            }
+            let withPackageUpdater = false;
+            let inlinedPyappify = false;
+            if (packageUpdate && fs.existsSync(appDataPath)) {
+                core.startGroup(`Building update packages for profile ${profile.name}`);
+                const version = preparedVersion || setupVersion || await getAppVersion();
+                if (!version) throw new Error('package_update needs an app version: push a version tag or set app_version.');
+                const meta = createPackageMeta({
+                    appName, profileName: profile.name, platform, version, repository,
+                    update: getUpdateConfig(config, repository, profile), files: buildManifest(appDataPath),
+                });
+                const issue = checkPackageUpdateSupport(appDataPath);
+                if (issue) core.warning(`Update packages were built, but the app cannot apply them: ${issue}.`);
+                withPackageUpdater = !issue;
+                inlinedPyappify = findPackageUpdateSupport(appDataPath) === 'working';
+                // MirrorChyan and other download pages hand out the full package as the app: it is
+                // laid out like the archive, with its cmds and app.json, which updates leave alone.
+                const fullExtra = {};
+                if (portable) fullExtra[appBinaryName] = fs.readFileSync(exeDestPath);
+                const appJsonPath = path.join(appDataPath, 'app.json');
+                if (fs.existsSync(appJsonPath)) fullExtra[`data/apps/${appName}/app.json`] = fs.readFileSync(appJsonPath);
+                const mainScript = getProfileValue(config.profiles, profile, 'main_script');
+                if (mainScript) {
+                    const runCmdName = `${appName}.cmd`;
+                    commands[runCmdName] = buildRunCmd({
+                        appName,
+                        profileName: profile.name,
+                        scriptRelPath: resolveMainScript(generatedDataPath, appName, mainScript),
+                        pythonPath: getProfilePythonPath(config.profiles, profile),
+                        admin: getProfileValue(config.profiles, profile, 'admin') === true,
+                        usePythonw: getProfileValue(config.profiles, profile, 'use_pythonw') === true,
+                    });
+                    if (withPackageUpdater) {
+                        commands[getUpdaterCmdName(appName)] = buildPackageUpdaterCmd({
+                            appName, profileName: profile.name, runCmdName, inlinedPyappify,
+                        });
+                    }
+                }
+                await buildUpdatePackages(archiver, {
+                    appDir: appDataPath, distDir, meta,
+                    notes: releaseNotes ? releaseNotes.notes : '',
+                    log: message => core.info(message), fullExtra: { ...fullExtra, ...commands },
+                });
+                core.endGroup();
+            }
+            if (packageZip) {
+                if (!fs.existsSync(generatedDataPath)) {
+                    throw new Error(`package_zip is enabled but no data was generated at ${generatedDataPath}`);
+                }
+                const mainScript = getProfileValue(config.profiles, profile, 'main_script');
+                if (!mainScript) throw new Error(`main_script not set for profile ${profile.name}`);
+                const runCmdName = `${appName}.cmd`;
+                const gitUpdater = packageZipUpdater && !localSource && !packageUpdate;
+                const updaterIssue = gitUpdater ? checkUpdaterSupport(generatedDataPath, appName) : '';
+                const withUpdater = gitUpdater && !updaterIssue;
+                if (updaterIssue) core.warning(`Skipping ${getUpdaterCmdName(appName)}: ${updaterIssue}.`);
+                const cmdFiles = [{
+                    name: runCmdName,
+                    content: buildRunCmd({
+                        appName,
+                        profileName: profile.name,
+                        scriptRelPath: resolveMainScript(generatedDataPath, appName, mainScript),
+                        pythonPath: getProfilePythonPath(config.profiles, profile),
+                        // With an updater the version changes after packaging, so pyappify reads it
+                        // from the repo or pyappify-package.json.
+                        appVersion: withUpdater || packageUpdate ? '' : readPreparedAppVersion(generatedDataPath, appName),
+                        admin: getProfileValue(config.profiles, profile, 'admin') === true,
+                        usePythonw: getProfileValue(config.profiles, profile, 'use_pythonw') === true,
+                    }),
+                }];
+                if (withPackageUpdater && packageZipUpdater) {
+                    cmdFiles.push({
+                        name: getUpdaterCmdName(appName),
+                        content: buildPackageUpdaterCmd({ appName, profileName: profile.name, runCmdName, inlinedPyappify }),
+                    });
+                }
+                if (portable) cmdFiles.push({ name: appBinaryName, content: fs.readFileSync(exeDestPath) });
+                if (withUpdater) {
+                    cmdFiles.push({
+                        name: getUpdaterCmdName(appName),
+                        content: buildUpdaterCmd({ appName, profileName: profile.name, runCmdName }),
+                    });
+                }
+                const packagePath = path.join(distDir, getZipPackageFileName(appName, platform, profile.name, appVersion, packageFormat));
+                // Archives run the app from working, a checkout that does not need repo (git data
+                // only). Only the updater reads repo, so archives without it leave repo out.
+                // Next to the app folder, so the move is a rename on the same drive (a temp dir on
+                // another drive fails with EXDEV), yet outside what the archive packs.
+                const stashedRepoPath = path.join(distDir, `.repo_stash_${appName}`);
+                const stashRepo = !http && !withUpdater && fs.existsSync(bundledRepoPath);
+                if (stashRepo) {
+                    await removeIfExists(stashedRepoPath);
+                    await io.mv(bundledRepoPath, stashedRepoPath);
+                    core.info('Leaving the app repository out of the archive: it has no updater to use it.');
+                }
+                try {
+                    if (packageFormat === '7z') {
+                        await create7zPackage(exec.exec, sevenZip, distDir, appName, cmdFiles, packagePath);
+                    } else {
+                        await createZipPackage(archiver, generatedDataPath, cmdFiles, packagePath, appName);
+                    }
+                } finally {
+                    if (stashRepo) await io.mv(stashedRepoPath, bundledRepoPath);
+                }
+                core.info(`Created ${packageFormat} package ${packagePath}`);
+            }
+            if (buildSetup) {
+                const installerName = getInstallerFileName(`${appName}-${platform}-${profile.name}-setup`, appVersion);
+                const bundleProfile = async (name, config) => {
+                    await exec.exec('pnpm', ['tauri', 'bundle', ...(config ? ['--config', config] : [])], { cwd: buildDir });
+                    const nsisDir = path.join(buildDir, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
+                    const file = fs.readdirSync(nsisDir).find(f => f.endsWith('.exe'));
+                    if (!file) throw new Error(`Could not find the generated NSIS installer in ${nsisDir}`);
+                    await io.mv(path.join(nsisDir, file), path.join(distDir, name));
+                    core.info(`Created installer ${name}`);
+                };
+                if (http) {
+                    if (!commands[`${appName}.cmd`]) throw new Error(`main_script not set for profile ${profile.name}`);
+                    await io.mv(generatedDataPath, tauriDataPath);
+                    await withHttpSetup(path.join(buildDir, 'src-tauri'), appName, commands,
+                        config => bundleProfile(installerName.replace(/\.exe$/, '-http-update.exe'), config));
+                    await removeIfExists(tauriDataPath);
+                }
+                // Setup installs update through the launcher with git and pip. pyappify-package.json would
+                // make the app also offer package updates, which the launcher's versions do not follow.
+                fs.rmSync(path.join(appDataPath, 'pyappify-package.json'), { force: true });
+                if (portable && packageUpdate) fs.rmSync(portableLauncher, { force: true });
+                if (portable && packageZip && !packageUpdate) fs.rmSync(portableMarker, { force: true });
+                if (fs.existsSync(gitData)) {
+                    await io.mv(gitData, tauriDataPath);
+                    core.info(`Moved data for profile ${profile.name} to ${tauriDataPath}`);
+                }
 
-            const newInstallerName = `${appName}-${platform}-${profile.name}-setup.exe`;
-            const destInstallerPath = path.join(distDir, newInstallerName);
-            await io.mv(sourceInstallerPath, destInstallerPath);
-            core.info(`Created and moved installer to ${destInstallerPath}`);
+                await bundleProfile(installerName);
+            } else if (http) {
+                await removeIfExists(gitData);
+            }
 
             for (const file of fs.readdirSync(appDistDir)) {
                 if (file !== appBinaryName) {
@@ -72398,8 +74161,15 @@ async function run() {
         }
 
         await removeIfExists(appDistDir);
+        if (localSource) await removeIfExists(snapshotDir);
         core.info(`deleting ${appDistDir}`);
         core.endGroup();
+
+        // Outside distDir, so a release step uploading pyappify_dist/* does not attach it.
+        const releaseNotesPath = 'pyappify_release_notes.md';
+        fs.writeFileSync(releaseNotesPath, releaseNotes ? releaseNotes.notes : '');
+        core.setOutput('release-notes', releaseNotes ? releaseNotes.notes : '');
+        core.setOutput('release-notes-path', releaseNotesPath);
 
         const releaseFiles = fs.readdirSync(distDir).map(f => path.join(distDir, f));
         const assets = releaseFiles.join('\n')
